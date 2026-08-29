@@ -526,11 +526,11 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "bytesize"
-version = "1.3.3"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e93abca9e28e0a1b9877922aacb20576e05d4679ffa78c3d6dc22a26a216659"
+checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1000,6 +1000,35 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
+
+[[package]]
+name = "drivestage-gui"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "bytesize",
+ "chrono",
+ "directories",
+ "env_logger",
+ "futures",
+ "iced",
+ "iced_aw",
+ "log",
+ "nix 0.27.1",
+ "once_cell",
+ "regex",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "uuid",
+ "which",
+ "zeroize",
+]
 
 [[package]]
 name = "drm"
@@ -2367,34 +2396,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "multiboot-usb-gui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-stream",
- "bytesize",
- "chrono",
- "directories",
- "env_logger",
- "futures",
- "iced",
- "iced_aw",
- "log",
- "nix 0.27.1",
- "once_cell",
- "regex",
- "rfd",
- "serde",
- "serde_json",
- "sysinfo",
- "thiserror 1.0.69",
- "tokio",
- "tokio-stream",
- "uuid",
- "which",
 ]
 
 [[package]]
@@ -5370,6 +5371,12 @@ dependencies = [
  "syn 2.0.119",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
 
 [[package]]
 name = "zerotrie"
