@@ -1,0 +1,35 @@
+# drivestage — root workspace manifest
+#
+# This file makes `cargo install --git https://git.dcos.net/dcosnet/DriveStage`
+# work without --path: cargo discovers the workspace, builds the gui/ member,
+# and installs the `drivestage-gui` binary.
+#
+# Author: Jeremy Anderson <info@dcos.net> — https://dcos.net
+# License: MIT
+# Repository: https://git.dcos.net/dcosnet/DriveStage
+
+[workspace]
+members = ["gui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+authors = ["Jeremy Anderson <info@dcos.net>"]
+repository = "https://git.dcos.net/dcosnet/DriveStage"
+homepage = "https://dcos.net"
+description = "A Linux-native toolkit for building DriveStage drives — bash engine + optional Rust GUI"
+keywords = ["usb", "boot", "grub", "uefi", "drivestage"]
+categories = ["development-tools", "hardware-support"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+debug = true
