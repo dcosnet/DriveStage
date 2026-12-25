@@ -17,6 +17,8 @@ use crate::theme::Palette;
 pub struct MenuEditorPage {
     pub content: Content,
     pub loaded_path: Option<String>,
+    /// Disk the file was loaded from, re-mounted before Save.
+    pub loaded_disk: Option<String>,
     pub dirty: bool,
     pub loading: bool,
     pub saving: bool,
@@ -37,6 +39,7 @@ impl Default for MenuEditorPage {
         Self {
             content: Content::new(),
             loaded_path: None,
+            loaded_disk: None,
             dirty: false,
             loading: false,
             saving: false,
@@ -57,19 +60,34 @@ impl MenuEditorPage {
     ) {
         match msg {
             MenuEditorMessage::Load => {
-                let mount = disk.map(|_d| "/mnt/drivestage/payload".to_string());
-                if let Some(mount) = mount {
-                    self.loading = true;
-                    let path = format!("{}/boot/grub/custom.cfg", mount);
-                    self.loaded_path = Some(path.clone());
-                    let effect: super::Effect<MenuEditorMessage> = Box::pin(async move {
-                        match tokio::fs::read_to_string(&path).await {
-                            Ok(s) => MenuEditorMessage::Loaded(Ok(s)),
-                            Err(_) => MenuEditorMessage::Loaded(Ok(DEFAULT_CUSTOM_CFG.to_string())),
-                        }
-                    });
-                    return (None, Some(effect));
-                }
+                let (mount, dev) = match disk {
+                    Some(d) => (
+                        crate::core::payload::PAYLOAD_MOUNT.to_string(),
+                        d.path.to_string_lossy().into_owned(),
+                    ),
+                    None => {
+                        self.status =
+                            "Select a drive in the DEVICES panel first.".into();
+                        return (None, None);
+                    }
+                };
+                self.loading = true;
+                let path = format!("{}/boot/grub/custom.cfg", mount);
+                self.loaded_path = Some(path.clone());
+                self.loaded_disk = Some(dev.clone());
+                let sudo = sudo.clone();
+                let effect: super::Effect<MenuEditorMessage> = Box::pin(async move {
+                    // Without this the editor read (and Save wrote) the empty
+                    // host directory under /mnt instead of the USB drive.
+                    if let Err(e) = crate::core::payload::mount_drive(&sudo, &dev).await {
+                        return MenuEditorMessage::Loaded(Err(e.to_string()));
+                    }
+                    match tokio::fs::read_to_string(&path).await {
+                        Ok(s) => MenuEditorMessage::Loaded(Ok(s)),
+                        Err(_) => MenuEditorMessage::Loaded(Ok(DEFAULT_CUSTOM_CFG.to_string())),
+                    }
+                });
+                return (None, Some(effect));
             }
             MenuEditorMessage::Loaded(res) => {
                 self.loading = false;
@@ -92,10 +110,18 @@ impl MenuEditorPage {
                     Some(p) => p.clone(),
                     None => return (None, None),
                 };
+                let dev = match &self.loaded_disk {
+                    Some(d) => d.clone(),
+                    None => return (None, None),
+                };
                 let text_val = self.content.text().to_string();
                 self.saving = true;
                 let sudo = sudo.clone();
                 let effect: super::Effect<MenuEditorMessage> = Box::pin(async move {
+                    // A deploy/scan since Load will have unmounted the drive.
+                    if let Err(e) = crate::core::payload::mount_drive(&sudo, &dev).await {
+                        return MenuEditorMessage::Saved(Err(e.to_string()));
+                    }
                     let tmp = format!("/tmp/ds_custom_{}.cfg", std::process::id());
                     let write_result = tokio::fs::write(&tmp, text_val.as_bytes()).await;
                     if let Err(e) = write_result {
@@ -152,7 +178,8 @@ impl MenuEditorPage {
         let actions = row![
             button(text("Load").size(13.0))
                 .on_press(MenuEditorMessage::Load)
-                .padding(Padding::new(8.0)),
+                .padding(Padding::new(8.0))
+                .style(super::widgets::secondary()),
             button(
                 text("Save")
                     .size(13.0)

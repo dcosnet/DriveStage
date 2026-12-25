@@ -196,31 +196,65 @@ pub async fn delete_payload(sudo: &SudoSession, payload_path: &str) -> Result<()
     Ok(())
 }
 
-/// Mount the payload partition.
-pub async fn mount_payload(sudo: &SudoSession, payload_dev: &str, mountpoint: &str) -> Result<()> {
-    let _ = fs::create_dir_all(mountpoint).await;
-    let argv = ["mount", payload_dev, mountpoint];
-    let code = sudo.run_streaming(&argv, |_: String| {}).await?;
-    if code != 0 {
-        return Err(AppError::Payload(format!("mount failed (exit {})", code)));
-    }
-    Ok(())
+/// Where the engine mounts the payload partition (its default MOUNT_BASE).
+pub const PAYLOAD_MOUNT: &str = "/mnt/drivestage/payload";
+
+/// Mount the drive's payload partition at [`PAYLOAD_MOUNT`] and its ESP
+/// below it, via the engine's `mount` subcommand (which knows the sda3 /
+/// nvme0n1p3 / loop0p3 naming and leaves the mounts in place).
+///
+/// Every engine command (deploy, scan, list...) unmounts the drive when it
+/// exits, so callers that read or write files on the drive must call this
+/// first — otherwise they silently use the empty host directory instead.
+pub async fn mount_drive(sudo: &SudoSession, disk: &str) -> Result<()> {
+    let script = crate::core::script::script_path()?;
+    let out = sudo
+        .run_capture(&["bash", script.as_str(), "mount", disk])
+        .await?;
+    let mounted_at = out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('/'))
+        .unwrap_or("");
+    check_mountpoint(mounted_at)
 }
 
-/// Unmount everything on a disk.
+fn check_mountpoint(mounted_at: &str) -> Result<()> {
+    if mounted_at == PAYLOAD_MOUNT {
+        Ok(())
+    } else if mounted_at.is_empty() {
+        Err(AppError::Payload("engine did not report a payload mountpoint".into()))
+    } else {
+        Err(AppError::Payload(format!(
+            "payload partition is already mounted at {}; unmount it there first",
+            mounted_at
+        )))
+    }
+}
+
+/// Unmount everything DriveStage mounted for a disk (engine `umount`).
 pub async fn unmount_disk(sudo: &SudoSession, disk: &str) -> Result<()> {
-    let cmd = format!(
-        "umount {}?* 2>/dev/null; umount {} 2>/dev/null; sync",
-        disk, disk
-    );
-    let argv = ["bash", "-c", cmd.as_str()];
-    let _ = sudo.run_streaming(&argv, |_: String| {}).await;
+    let script = crate::core::script::script_path()?;
+    let code = sudo
+        .run_streaming(&["bash", script.as_str(), "umount", disk], |_: String| {})
+        .await?;
+    if code != 0 {
+        return Err(AppError::Payload(format!("unmount failed (exit {})", code)));
+    }
+    let _ = sudo.run_streaming(&["sync"], |_: String| {}).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_mountpoint() {
+        assert!(check_mountpoint(PAYLOAD_MOUNT).is_ok());
+        assert!(check_mountpoint("").is_err());
+        assert!(check_mountpoint("/media/user/DRIVESTAGE").is_err());
+    }
 
     #[test]
     fn test_is_tarball_ext() {

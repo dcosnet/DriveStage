@@ -7,7 +7,7 @@
 //!   - Sector size, transport, rotational flag
 
 use iced::widget::{self, button, column, container, row, scrollable, text};
-use iced::{Command, Element, Font, Length, Padding};
+use iced::{Alignment, Command, Element, Font, Length, Padding};
 
 use crate::core::{BlockDevice, SudoSession};
 use crate::theme::Palette;
@@ -124,12 +124,23 @@ impl DiagnosticsPage {
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
 
+        // Refresh re-reads SMART + partition table for the selected disk.
+        let refresh_btn = button(text("Refresh").size(12.0).font(Font::MONOSPACE))
+            .on_press_maybe(disk.map(|d| {
+                DiagnosticsMessage::RefreshRequested(d.path.to_string_lossy().into_owned())
+            }))
+            .padding(Padding::new(8.0))
+            .style(super::widgets::secondary());
+
         let tabs = row![
             self.view_tab_button("Properties", DiagView::Properties),
             self.view_tab_button("Partition Table", DiagView::Partitions),
             self.view_tab_button("SMART", DiagView::Smart),
+            widget::horizontal_space(),
+            refresh_btn,
         ]
-        .spacing(4.0);
+        .spacing(4.0)
+        .align_items(Alignment::Center);
 
         let content = match self.active_view {
             DiagView::Properties => self.view_properties(disk),

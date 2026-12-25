@@ -145,3 +145,22 @@ pub fn positive() -> iced::theme::Button {
 pub fn branded(color: Color) -> iced::theme::Button {
     iced::theme::Button::Custom(Box::new(SolidButton::new(color, Palette::BG_DEEP)))
 }
+
+/// Card style for device-list entries. Selected entries get the accent
+/// border + elevated background; unselected ones stay subdued.
+pub fn device_card(selected: bool) -> iced::theme::Button {
+    if selected {
+        iced::theme::Button::Custom(Box::new(
+            SolidButton::new(Palette::BG_HOVER, Palette::FG_BRIGHT)
+                .with_border(Palette::ACCENT, 1.5),
+        ))
+    } else {
+        iced::theme::Button::Custom(Box::new(SolidButton {
+            bg: Palette::BG_SURFACE,
+            fg: Palette::FG_BRIGHT,
+            border: Palette::BORDER_DIM,
+            radius: 4.0,
+            border_width: 1.0,
+        }))
+    }
+}

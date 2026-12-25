@@ -1,6 +1,6 @@
 //! Main application state, Message enum, update + view functions.
 
-use iced::widget::{self, button, column, container, row, text};
+use iced::widget::{self, button, column, container, row, scrollable, text};
 use iced::{Alignment, Color, Command, Element, Font, Length, Padding, Theme};
 use std::future::Future;
 use std::pin::Pin;
@@ -55,6 +55,7 @@ pub enum Message {
     SudoPasswordSubmitted,
     SudoPasswordCancelled,
     OpenPasswordPrompt,
+    ClearSudo,
     OpenAbout,
     CloseAbout,
     Log(String),
@@ -162,17 +163,21 @@ impl iced::Application for App {
                 );
             }
             Message::DevicesLoaded(devs) => {
+                // Re-select the same physical device after a refresh (the
+                // index shifts when drives are plugged in or removed).
+                let prev_path = self
+                    .selected_device
+                    .and_then(|i| self.devices.get(i))
+                    .map(|d| d.path.clone());
                 self.devices = filter_safe_devices(devs);
                 self.scanning = false;
+                self.selected_device = prev_path.and_then(|p| {
+                    self.devices.iter().position(|d| d.path == p)
+                });
                 self.push_log(
-                    &format!("Found {} block device(s)", self.devices.len()),
+                    &format!("Found {} removable device(s)", self.devices.len()),
                     LogLevel::Info,
                 );
-                if let Some(i) = self.selected_device {
-                    if i >= self.devices.len() {
-                        self.selected_device = None;
-                    }
-                }
             }
             Message::SelectDevice(i) => {
                 self.selected_device = Some(i);
@@ -203,6 +208,14 @@ impl iced::Application for App {
             }
             Message::OpenPasswordPrompt => {
                 self.password_prompt_open = true;
+            }
+            Message::ClearSudo => {
+                let sudo = self.sudo.clone();
+                self.sudo_password.clear();
+                return Command::perform(
+                    async move { sudo.clear().await },
+                    |_| Message::RefreshDevices,
+                );
             }
             Message::OpenAbout => {
                 self.about_open = true;
@@ -243,12 +256,21 @@ impl iced::Application for App {
 
             Message::SetupMsg(m) => {
                 let disk = self.selected_disk().cloned();
+                let finished = matches!(m, ui::SetupMessage::SetupComplete(_));
                 let (cmd, effect) = self.setup.update(m, disk.as_ref(), &self.sudo);
+                let mut cmds = Vec::new();
                 if let Some(effect) = effect {
-                    return Command::perform(effect, Message::SetupMsg);
+                    cmds.push(Command::perform(effect, Message::SetupMsg));
                 }
                 if let Some(cmd) = cmd {
-                    return cmd.map(Message::SetupMsg);
+                    cmds.push(cmd.map(Message::SetupMsg));
+                }
+                if finished {
+                    // Drive layout changed — refresh the device list.
+                    cmds.push(Command::perform(async {}, |_| Message::RefreshDevices));
+                }
+                if !cmds.is_empty() {
+                    return Command::batch(cmds);
                 }
             }
             Message::PayloadMsg(m) => {
@@ -326,20 +348,34 @@ impl iced::Application for App {
                     .map(Message::DiagnosticsMsg)
             }
         };
+        let error_banner: Element<Message> = match &self.last_error {
+            Some(e) => self.view_error_banner(e),
+            None => row!().into(),
+        };
         let log_panel = self.view_log_panel();
 
         let main = column![
             header,
             tabs,
-            container(content)
-                .padding(Padding::new(20.0))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            error_banner,
+            row![
+                self.view_device_panel(),
+                container(content)
+                    .padding(Padding::new(20.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill),
             log_panel,
         ]
         .spacing(0);
 
-        if self.about_open {
+        if self.password_prompt_open {
+            let prompt = self.view_password_modal();
+            iced_aw::modal(main, Some(prompt)).into()
+        } else if self.about_open {
             let about = self.view_about_modal();
             iced_aw::modal(main, Some(about)).into()
         } else {
@@ -363,6 +399,144 @@ impl App {
 
     fn selected_disk(&self) -> Option<&BlockDevice> {
         self.selected_device.and_then(|i| self.devices.get(i))
+    }
+
+    /// Left sidebar listing the candidate drives. Click to select; the
+    /// selected entry is highlighted and all pages operate on it.
+    fn view_device_panel(&self) -> Element<'_, Message> {
+        let header = row![
+            text("DEVICES")
+                .size(11.0)
+                .font(Font::MONOSPACE)
+                .style(iced::theme::Text::Color(Palette::FG_DIM)),
+            widget::horizontal_space(),
+            text(format!("{}", self.devices.len()))
+                .size(11.0)
+                .font(Font::MONOSPACE)
+                .style(iced::theme::Text::Color(Palette::FG_DIM)),
+        ];
+
+        let body: Element<Message> = if self.devices.is_empty() {
+            let msg = if self.scanning {
+                "Scanning for drives…"
+            } else {
+                "No removable drives found.\n\nOnly removable USB / SD devices are \
+                 listed — internal disks are hidden for safety.\n\nPlug in a drive \
+                 and press Refresh."
+            };
+            container(
+                text(msg)
+                    .size(12.0)
+                    .style(iced::theme::Text::Color(Palette::FG_DIM)),
+            )
+            .padding(Padding::new(12.0))
+            .width(Length::Fill)
+            .into()
+        } else {
+            let cards: Vec<Element<Message>> = self
+                .devices
+                .iter()
+                .enumerate()
+                .map(|(i, d)| self.view_device_card(i, d))
+                .collect();
+            scrollable(column(cards).spacing(6.0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+
+        container(column![header, body].spacing(10.0).padding(Padding::new(10.0)))
+            .style(|_t: &iced::Theme| container::Appearance {
+                background: Some(iced::Background::Color(Palette::BG_DEEP)),
+                border: iced::Border {
+                    color: Palette::BORDER_DIM,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_device_card(&self, i: usize, d: &BlockDevice) -> Element<'_, Message> {
+        let selected = self.selected_device == Some(i);
+
+        let path = text(d.path.display().to_string())
+            .size(14.0)
+            .font(Font::MONOSPACE)
+            .style(iced::theme::Text::Color(Palette::FG_BRIGHT));
+        let size = text(d.size_human())
+            .size(12.0)
+            .font(Font::MONOSPACE)
+            .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
+        let model = text(d.model.clone().unwrap_or_else(|| "Unknown model".into()))
+            .size(11.0)
+            .style(iced::theme::Text::Color(Palette::FG_MUTED));
+        let tran = text(format!("● {}", d.transport_label()))
+            .size(10.0)
+            .font(Font::MONOSPACE)
+            .style(iced::theme::Text::Color(Palette::INFO));
+
+        let mut inner = column![
+            row![path, widget::horizontal_space(), size].align_items(Alignment::Center),
+            row![model, widget::horizontal_space(), tran].align_items(Alignment::Center),
+        ]
+        .spacing(3.0);
+
+        if d.has_mounts() {
+            inner = inner.push(
+                text("⚠ partitions mounted")
+                    .size(10.0)
+                    .font(Font::MONOSPACE)
+                    .style(iced::theme::Text::Color(Palette::WARN)),
+            );
+        }
+
+        button(container(inner).padding(Padding::new(10.0)))
+            .width(Length::Fill)
+            .on_press(Message::SelectDevice(i))
+            .style(super::ui::widgets::device_card(selected))
+            .into()
+    }
+
+    fn view_error_banner(&self, err: &str) -> Element<'_, Message> {
+        container(
+            row![
+                text("⚠")
+                    .size(14.0)
+                    .style(iced::theme::Text::Color(Palette::DANGER)),
+                text(err.to_string())
+                    .size(12.0)
+                    .width(Length::Fill),
+                button(text("Dismiss").size(11.0))
+                    .on_press(Message::DismissError)
+                    .padding(iced::Padding {
+                        top: 4.0,
+                        bottom: 4.0,
+                        left: 8.0,
+                        right: 8.0,
+                    })
+                    .style(super::ui::widgets::secondary()),
+            ]
+            .spacing(10.0)
+            .align_items(Alignment::Center)
+            .padding(Padding::new(10.0)),
+        )
+        .style(|_t: &iced::Theme| container::Appearance {
+            background: Some(iced::Background::Color(Color::from_rgba(
+                0.95, 0.42, 0.46, 0.10,
+            ))),
+            border: iced::Border {
+                color: Palette::DANGER,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .into()
     }
 
     fn view_header(&self) -> Element<'_, Message> {
@@ -389,19 +563,34 @@ impl App {
             .font(Font::MONOSPACE)
             .style(status_color);
 
-        let refresh_btn = button(text("Refresh").size(13.0))
-            .on_press(Message::RefreshDevices)
+        let refresh_btn = if self.scanning {
+            button(
+                text("Scanning…")
+                    .size(13.0)
+                    .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT)),
+            )
             .padding(iced::Padding {
                 top: 10.0,
                 bottom: 10.0,
                 left: 12.0,
                 right: 12.0,
             })
-            .style(super::ui::widgets::secondary());
+            .style(super::ui::widgets::secondary())
+        } else {
+            button(text("Refresh").size(13.0))
+                .on_press(Message::RefreshDevices)
+                .padding(iced::Padding {
+                    top: 10.0,
+                    bottom: 10.0,
+                    left: 12.0,
+                    right: 12.0,
+                })
+                .style(super::ui::widgets::secondary())
+        };
 
         let elevate_btn = if self.sudo.has_password_sync() {
             button(text("Clear sudo").size(13.0))
-                .on_press(Message::OpenPasswordPrompt)
+                .on_press(Message::ClearSudo)
                 .padding(iced::Padding {
                     top: 10.0,
                     bottom: 10.0,
@@ -551,13 +740,88 @@ impl App {
             .into()
     }
 
+    /// Password prompt overlay — the only way to feed the sudo session on
+    /// machines without cached credentials. Masked input; Enter submits.
+    fn view_password_modal(&self) -> Element<'_, Message> {
+        let title = text("SUDO AUTHENTICATION")
+            .size(16.0)
+            .font(Font::MONOSPACE)
+            .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
+        let desc = text(
+            "Enter your password to run privileged disk operations.\nThe password \
+             stays in memory for this session only and is wiped on Clear sudo.",
+        )
+        .size(12.0)
+        .style(iced::theme::Text::Color(Palette::FG_MUTED));
+
+        let input = widget::text_input("Password", &self.sudo_password)
+            .secure(true)
+            .on_input(Message::SudoPasswordChanged)
+            .on_submit(Message::SudoPasswordSubmitted)
+            .size(14.0)
+            .font(Font::MONOSPACE)
+            .width(Length::Fill);
+
+        let cancel_btn = button(text("Cancel").size(13.0))
+            .on_press(Message::SudoPasswordCancelled)
+            .padding(iced::Padding {
+                top: 8.0,
+                bottom: 8.0,
+                left: 14.0,
+                right: 14.0,
+            })
+            .style(super::ui::widgets::secondary());
+        let submit_btn = button(
+            text("Unlock")
+                .size(13.0)
+                .style(iced::theme::Text::Color(Palette::BG_DEEP)),
+        )
+        .on_press(Message::SudoPasswordSubmitted)
+        .padding(iced::Padding {
+            top: 8.0,
+            bottom: 8.0,
+            left: 14.0,
+            right: 14.0,
+        })
+        .style(super::ui::widgets::primary());
+
+        container(
+            column![title, desc, input, row![widget::horizontal_space(), cancel_btn, submit_btn]
+                .spacing(8.0)
+                .align_items(Alignment::Center)]
+            .spacing(14.0)
+            .padding(iced::Padding {
+                top: 24.0,
+                bottom: 24.0,
+                left: 28.0,
+                right: 28.0,
+            })
+            .width(Length::Fixed(420.0)),
+        )
+        .style(|_t: &iced::Theme| container::Appearance {
+            background: Some(iced::Background::Color(Palette::BG_ELEVATED)),
+            border: iced::Border {
+                color: Palette::ACCENT,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                offset: iced::Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+
     fn view_about_modal(&self) -> Element<'_, Message> {
         // Title row: app name + version, close button on right
         let title = text("drivestage")
             .size(22.0)
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
-        let version = text("0.4.0")
+        let version = text("0.5.1")
             .size(13.0)
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::FG_MUTED));

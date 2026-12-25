@@ -7,6 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-18
+
+Verified end to end on a loop device and in QEMU (OVMF UEFI and SeaBIOS):
+setup → deploy → list → scan → boot GParted Live from its ISO file, both
+firmware types. `scripts/test_loop_device.sh` passes all 17 checks.
+
+### Fixed
+- `setup` failed on every drive: the default ESP label `DRIVESTAGE-EFI` is 14 characters and FAT32 allows 11, so `mkfs.fat` aborted after partitioning. Default is now `DSTAGE-EFI`; the engine (`check_labels`) and the GUI Setup page reject over-long or invalid labels before touching the disk. Drives made with the old label are still recognized
+- GRUB menu was always empty: the boot-time scan used `*.[iI][sS][oO]` globs, but GRUB wildcards have no bracket classes, so nothing matched. Each extension case is now listed explicitly
+- Every ISO was detected as "unknown": `regexp --quiet --ignore-case` is not valid GRUB syntax. Detection now uses case-insensitive bracket patterns, and the basename extraction uses GRUB's `--set=1:var` ERE form
+- Distro family checks with `[ a ] || [ b ]` were a GRUB syntax error (GRUB's `[` has no `||` chaining) — replaced with single `regexp '^(a|b|c)$'` tests; the generated `grub.cfg` now passes `grub-script-check`
+- Menu entries booted the wrong file: inside a `menuentry` body `$1` is the entry title, so `set iso_path="$1"` pointed at the title. Entries now use `$2` (and `$3` for the RHEL-family distro name, which was never passed)
+- Mount helpers printed progress to stdout while callers captured stdout as the mountpoint, so `setup`/`deploy`/`scan`/`list`/`shell` built paths from log text. Progress now goes to stderr, and an existing mount is reused at its real location
+- `list` aborted under `set -e` on the first payload (`((found++))` with found=0), and `list`/`scan` never counted anything because `globs=($flags)` glob-expanded `*.iso` against the current directory
+- `unmount_all` aborted under `pipefail` when a partition was not mounted (findmnt exits 1)
+- `shell` unmounted the drive on exit despite the help saying it would not
+- UEFI `grub-install` (engine and GUI) wrote a boot entry into the HOST's firmware NVRAM — now `--no-nvram`
+- Alpine entries dropped into Alpine's emergency shell: Alpine's initramfs cannot boot from an ISO file on another filesystem. The entry now explains this instead of failing
+- "Drop to GRUB command line" ran a bogus `configfile (cmdpath)`; replaced by "UEFI firmware settings" (`fwsetup`, EFI only) — `c` at the menu still opens the command line
+- GUI Menu Editor, Bootloader page and Setup's non-GRUB install read and wrote the empty host directory `/mnt/drivestage/payload` (the engine unmounts on exit), so "Saved." could mean "written to the host". They now mount the drive through the engine first and report errors; payload refresh no longer ignores mount failures and handles `loop`/`nvme`/`mmcblk` naming
+- GUI Eject used `umount /dev/sdX?*`; it now calls the engine's `umount`
+- `make` refused every target ("missing separator"): Makefile recipes were indented with spaces instead of tabs
+- `test_loop_device.sh`: attached the image without `-P` (no partition nodes), grepped `boot/grub.cfg` instead of `boot/grub/grub.cfg`, failed `list` checks through SIGPIPE under pipefail, and leaked a mounted loop device on failure
+
+### Added
+- Engine `mount <device>` / `umount <device>` subcommands (used by the GUI)
+- `test_loop_device.sh` now checks `grub.cfg` with `grub-script-check`, deploys and lists a payload, and exercises `umount`
+
+### Changed
+- systemd-boot, Limine and rEFInd are labelled **experimental** in the GUI: none of them can loop-mount ISO files (and systemd-boot cannot read the ext4 payload partition), so their generated entries do not boot deployed ISOs. GRUB2 remains the supported loader
+- Rootfs-directory entries are labelled experimental: the kernel mounts the whole payload partition as `/`, so a rootfs in a subdirectory only boots if its initramfs can switch_root into it. Dropped the non-existent `systemd.post_install` option
+
+## [0.5.0] - 2026-11-29 (never released; superseded by 0.5.1)
+
+### Added
+- Device selection panel in the GUI — sidebar lists candidate removable drives (path, model, size, transport, mounted warning) and drives every page; selection now survives device refreshes (tracked by path, not list index)
+- Partition layout configuration in the Setup page — ESP size, BIOS boot size, and payload partition size (fill remaining disk or fixed GiB), all validated against the selected drive's capacity before provisioning
+- Visual layout preview in the Setup page — proportional stacked bar (ESP / BIOS boot / Payloads / unallocated) with legend, validation errors, and a warning for tight ESPs
+- `PAYLOAD_SIZE_MB` engine env var — give the payload partition a fixed size (MiB); 0 (default) keeps the previous fill-all-remaining-space behavior; oversubscribed layouts are rejected with a clear error
+- 8 unit tests covering layout computation, validation bounds, and size formatting
+
+### Changed
+- GUI passes `BIOS_BOOT_SIZE_MB` and `PAYLOAD_SIZE_MB` through to the engine alongside the existing `ESP_SIZE_MB`
+- Setup completes with an automatic device-list refresh so the new layout shows up immediately
+- Dismissible error banner across the top of the window; Refresh button shows a scanning state
+- Size inputs keep partial text while typing (previously any non-numeric input silently reset to 512)
+
+### Fixed
+- Sudo password prompt was unreachable — `Authenticate` set the flag but no modal was ever rendered, so machines without cached sudo credentials could not run any privileged operation. Added a masked-password modal (Enter submits, Cancel dismisses); `Clear sudo` now actually clears the session instead of reopening the prompt
+- Payload list rows were not clickable — `Select` existed but nothing emitted it, making Delete unusable. Rows are now selectable buttons and Delete is enabled only when a row is selected
+- Diagnostics page told users to "click Refresh" with no Refresh button — added one next to the view tabs
+- Menu editor no longer silently ignores Load with no drive selected
+- `blkstage.sh` now writes partition types as full GPT GUIDs instead of short hex codes (`EF00`/`EF02`/`8300`) — util-linux ≥ 2.42 sfdisk rejects the short forms, which made `setup` fail on current distros
+- Ctrl-C during `clean`/`setup` is honored immediately again: signal traps now exit at once, and the EXIT cleanup no longer waits up to 30 s per missing partition node (`unmount_all` on a blank drive used to hang for ~60 s before responding)
+
+### Changed (UI polish)
+- Payload / Bootloader / Menu Editor / Diagnostics buttons now use the shared theme styles (primary/secondary/destructive) instead of stock gray
+- Deploying payloads shows progress state; stale selection and errors clear on successful refresh
+
 ## [0.4.0] - 2026-08-29
 
 ### Added

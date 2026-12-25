@@ -18,6 +18,8 @@
 #   scan     <device>          Extract tarballs + refresh auto-scan grub.cfg UUID
 #   list     <device>          Show registered payloads and sizes
 #   shell    <device>          Mount partitions and open a helper shell
+#   mount    <device>          Mount payload + ESP and leave them mounted
+#   umount   <device>          Release all DriveStage mounts on <device>
 #   clean    <device>          Wipe partition table (DESTRUCTIVE)
 #
 # Usage:
@@ -42,7 +44,7 @@ shopt -s extglob
 ESP_SIZE_MB="${ESP_SIZE_MB:-512}"
 BIOS_BOOT_SIZE_MB="${BIOS_BOOT_SIZE_MB:-1}"
 PAYLOAD_LABEL="${PAYLOAD_LABEL:-DRIVESTAGE}"
-ESP_LABEL="${ESP_LABEL:-DRIVESTAGE-EFI}"
+ESP_LABEL="${ESP_LABEL:-DSTAGE-EFI}"
 MOUNT_BASE="${MOUNT_BASE:-/mnt/drivestage}"
 CONF_FILE="${CONF_FILE:-/etc/drivestage.conf}"
 
@@ -83,6 +85,21 @@ abort(){ log_error "$*"; exit 130; }
 # ----------------------------------------------------------------------------
 check_root() {
     [[ $EUID -eq 0 ]] || die "Must run as root (try: sudo $0 $*)."
+}
+
+# Filesystem labels are validated before anything touches the disk:
+# FAT32 allows at most 11 characters, ext4 at most 16 bytes. An over-long
+# ESP label used to make mkfs.fat fail half-way through setup, leaving a
+# freshly partitioned but unformatted drive.
+check_labels() {
+    (( ${#ESP_LABEL} >= 1 && ${#ESP_LABEL} <= 11 )) \
+        || die "ESP_LABEL '$ESP_LABEL' must be 1-11 characters (FAT32 limit)."
+    [[ "$ESP_LABEL" =~ ^[A-Za-z0-9_-]+$ ]] \
+        || die "ESP_LABEL '$ESP_LABEL' may only contain letters, digits, '-' and '_'."
+    local plen
+    plen="$(printf '%s' "$PAYLOAD_LABEL" | wc -c)"
+    (( plen >= 1 && plen <= 16 )) \
+        || die "PAYLOAD_LABEL '$PAYLOAD_LABEL' must be 1-16 bytes (ext4 limit)."
 }
 
 check_commands() {
@@ -282,25 +299,53 @@ wipe_signatures() {
 #   1: ESP            FAT32,  EFI System Partition type (EF00)
 #   2: BIOS Boot      1 MiB,  BIOS boot type        (EF02)
 #   3: Payloads       ext4,   Linux filesystem type (8300)
+# PAYLOAD_SIZE_MB > 0 gives the payload partition a fixed size, leaving the
+# remainder of the disk unallocated; 0 (default) fills all remaining space.
 create_partitions() {
     local disk="$1"
     local total_mb
     total_mb="$(disk_size_mb "$disk")"
 
+    local esp_sectors=$(( ESP_SIZE_MB * 1024 * 1024 / 512 ))
+    local bios_sectors=$(( BIOS_BOOT_SIZE_MB * 1024 * 1024 / 512 ))
+    local payload_sectors=0
+    local payload_size_field=""
+
+    # Validate sizes fit on the disk before touching the partition table.
+    local payload_mb="${PAYLOAD_SIZE_MB:-0}"
+    local overhead_mb=$(( ESP_SIZE_MB + BIOS_BOOT_SIZE_MB ))
+    if (( payload_mb > 0 )); then
+        (( overhead_mb + payload_mb <= total_mb )) || die \
+            "Requested layout (${ESP_SIZE_MB} MiB ESP + ${BIOS_BOOT_SIZE_MB} MiB BIOS boot + ${payload_mb} MiB payload = $(( overhead_mb + payload_mb )) MiB) exceeds disk size (${total_mb} MiB)."
+        payload_sectors=$(( payload_mb * 1024 * 1024 / 512 ))
+        payload_size_field="size=${payload_sectors},"
+        log_step "Payload partition: fixed ${payload_mb} MiB ($(( total_mb - overhead_mb - payload_mb )) MiB left unallocated)."
+    else
+        (( overhead_mb + 16 <= total_mb )) || die \
+            "Disk (${total_mb} MiB) is too small for a ${ESP_SIZE_MB} MiB ESP + ${BIOS_BOOT_SIZE_MB} MiB BIOS boot partition."
+    fi
+
     log_step "Creating GPT partition table on $disk (total ${total_mb} MiB)..."
+    # Partition types are written as full GPT GUIDs rather than sfdisk's
+    # short hex codes (EF00/EF02/8300) — util-linux >= 2.42 rejects the
+    # short forms, while full GUIDs are accepted by every sfdisk version.
+    #   ESP        C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+    #   BIOS boot  21686148-6449-6E6F-744E-656564454649
+    #   Linux fs   0FC63DAF-8483-4772-8E79-3D69D8477DE4
     sfdisk "$disk" <<EOF
 label: gpt
 unit: sectors
 first-lba: 2048
 
 # ESP — UEFI System Partition (FAT32)
-start=2048, size=$(( ESP_SIZE_MB * 1024 * 1024 / 512 )), type=EF00, name=ESP
+start=2048, size=${esp_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=ESP
 
 # BIOS Boot Partition (for GRUB i386-pc embedding, unformatted)
-start=$(( 2048 + ESP_SIZE_MB * 1024 * 1024 / 512 )), size=$(( BIOS_BOOT_SIZE_MB * 1024 * 1024 / 512 )), type=EF02, name=BIOSBOOT
+start=$(( 2048 + esp_sectors )), size=${bios_sectors}, type=21686148-6449-6E6F-744E-656564454649, name=BIOSBOOT
 
 # Payload Partition (ext4, holds ISOs / rootfs tarballs / images)
-start=$(( 2048 + (ESP_SIZE_MB + BIOS_BOOT_SIZE_MB) * 1024 * 1024 / 512 )), type=8300, name=PAYLOADS
+# size omitted -> sfdisk fills all remaining space (reserving the backup GPT)
+start=$(( 2048 + esp_sectors + bios_sectors )), ${payload_size_field} type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=PAYLOADS
 EOF
 
     # Re-read partition table
@@ -353,10 +398,13 @@ mount_payload_partition() {
     p3="$(get_partition "$disk" 3)"
     mnt="${MOUNT_BASE}/payload"
     mkdir -p "$mnt"
-    if findmnt -n "$p3" >/dev/null; then
-        log_dim "    $p3 already mounted at $(findmnt -n -o TARGET "$p3")"
+    if findmnt -n --source "$p3" >/dev/null; then
+        # Reuse an existing mount wherever it is — callers build paths from
+        # the printed mountpoint, so it has to be the real one.
+        mnt="$(findmnt -n -o TARGET --source "$p3" | head -n1)"
+        log_dim "    $p3 already mounted at $mnt" >&2
     else
-        log_step "Mounting $p3 at $mnt..."
+        log_step "Mounting $p3 at $mnt..." >&2
         mount "$p3" "$mnt"
     fi
     printf '%s' "$mnt"
@@ -368,10 +416,11 @@ mount_esp_partition() {
     p1="$(get_partition "$disk" 1)"
     mnt="${payload_mnt}/boot/efi"
     mkdir -p "$mnt"
-    if findmnt -n "$p1" >/dev/null; then
-        log_dim "    $p1 already mounted at $(findmnt -n -o TARGET "$p1")"
+    if findmnt -n --source "$p1" >/dev/null; then
+        mnt="$(findmnt -n -o TARGET --source "$p1" | head -n1)"
+        log_dim "    $p1 already mounted at $mnt" >&2
     else
-        log_step "Mounting $p1 at $mnt..."
+        log_step "Mounting $p1 at $mnt..." >&2
         mount "$p1" "$mnt"
     fi
     printf '%s' "$mnt"
@@ -399,12 +448,17 @@ unmount_all() {
     # Step-down per-partition cleanup: deepest mount first.
     # Resolves any stragglers that umount -R missed (rare, but seen on
     # busy loop devices during test_loop_device.sh).
-    local p
-    for p in \
-        "$(get_partition "$disk" 1 2>/dev/null || true)" \
-        "$(get_partition "$disk" 3 2>/dev/null || true)"; do
-        [[ -n "$p" ]] || continue
-        findmnt -n -o TARGET --source "$p" 2>/dev/null \
+    #
+    # NOTE: nodes are checked with a plain [[ -b ]] instead of get_partition —
+    # get_partition waits up to 30s per missing node, which turned cleanup on
+    # a blank/partition-less disk into a 60s hang that ignored Ctrl-C.
+    local prefix p
+    prefix="$(part_prefix "$disk")"
+    for p in "${prefix}1" "${prefix}3"; do
+        [[ -b "$p" ]] || continue
+        # findmnt exits 1 when $p is not mounted; under pipefail that used to
+        # abort unmount_all (and the 'umount' command) on an idle drive.
+        { findmnt -n -o TARGET --source "$p" 2>/dev/null || true; } \
             | tac \
             | while read -r m; do umount "$m" 2>/dev/null || true; done
     done
@@ -496,6 +550,7 @@ install_grub() {
         --efi-directory="$esp_mnt" \
         --boot-directory="${payload_mnt}/boot" \
         --removable \
+        --no-nvram \
         --recheck 2>&1 | sed 's/^/    /' || grub_failed=1
     if [[ "$grub_failed" -ne 0 ]]; then
         die "UEFI GRUB install failed. Aborting setup to prevent an unbootable drive."
@@ -572,60 +627,63 @@ search --no-floppy --fs-uuid --set=root $ds_payload_uuid
 # Args: $1 = iso_path (full path), $2 = iso_name (basename)
 # ============================================================================
 function ds_iso_entry {
+    # Function arguments: $1 = full path, $2 = basename. (Inside each
+    # menuentry body below, $1 is the entry TITLE and $2 the path.)
     set iso_path="$1"
     set iso_name="$2"
     set distro="unknown"
 
-    # --- Distro detection via regexp (POSIX BRE, case-sensitive) ---
-    # Most real-world ISO filenames are lowercase, so we match lowercase.
-    if regexp --quiet --ignore-case 'ubuntu' "$iso_name"; then set distro="ubuntu"
-    elif regexp --quiet --ignore-case 'archlinux' "$iso_name"; then set distro="arch"
-    elif regexp --quiet --ignore-case 'arch-' "$iso_name"; then set distro="arch"
-    elif regexp --quiet --ignore-case 'debian.*live' "$iso_name"; then set distro="debian-live"
-    elif regexp --quiet --ignore-case 'debian-live' "$iso_name"; then set distro="debian-live"
-    elif regexp --quiet --ignore-case 'debian' "$iso_name"; then set distro="debian"
-    elif regexp --quiet --ignore-case 'manjaro' "$iso_name"; then set distro="manjaro"
-    elif regexp --quiet --ignore-case 'fedora' "$iso_name"; then set distro="fedora"
-    elif regexp --quiet --ignore-case 'centos-stream' "$iso_name"; then set distro="centos_stream"
-    elif regexp --quiet --ignore-case 'centos_stream' "$iso_name"; then set distro="centos_stream"
-    elif regexp --quiet --ignore-case 'centos' "$iso_name"; then set distro="centos"
-    elif regexp --quiet --ignore-case 'rocky' "$iso_name"; then set distro="rocky"
-    elif regexp --quiet --ignore-case 'alma' "$iso_name"; then set distro="alma"
-    elif regexp --quiet --ignore-case 'tumbleweed' "$iso_name"; then set distro="opensuse"
-    elif regexp --quiet --ignore-case 'leap' "$iso_name"; then set distro="opensuse"
-    elif regexp --quiet --ignore-case 'opensuse' "$iso_name"; then set distro="opensuse"
-    elif regexp --quiet --ignore-case 'kali' "$iso_name"; then set distro="kali"
-    elif regexp --quiet --ignore-case 'parrot' "$iso_name"; then set distro="parrot"
-    elif regexp --quiet --ignore-case 'tails' "$iso_name"; then set distro="tails"
-    elif regexp --quiet --ignore-case 'knoppix' "$iso_name"; then set distro="knoppix"
-    elif regexp --quiet --ignore-case 'systemrescue' "$iso_name"; then set distro="systemrescue"
-    elif regexp --quiet --ignore-case 'system-rescue' "$iso_name"; then set distro="systemrescue"
-    elif regexp --quiet --ignore-case 'alpine' "$iso_name"; then set distro="alpine"
-    elif regexp --quiet --ignore-case 'void' "$iso_name"; then set distro="void"
-    elif regexp --quiet --ignore-case 'gentoo' "$iso_name"; then set distro="gentoo"
-    elif regexp --quiet --ignore-case 'slax' "$iso_name"; then set distro="slax"
-    elif regexp --quiet --ignore-case 'tinycore' "$iso_name"; then set distro="tinycore"
-    elif regexp --quiet --ignore-case 'clonezilla' "$iso_name"; then set distro="clonezilla"
-    elif regexp --quiet --ignore-case 'gparted' "$iso_name"; then set distro="gparted"
-    elif regexp --quiet --ignore-case 'mint' "$iso_name"; then set distro="mint"
-    elif regexp --quiet --ignore-case 'elementary' "$iso_name"; then set distro="elementary"
-    elif regexp --quiet --ignore-case 'pop-os' "$iso_name"; then set distro="popos"
-    elif regexp --quiet --ignore-case 'pop_os' "$iso_name"; then set distro="popos"
+    # --- Distro detection via regexp ---
+    # GRUB's regexp takes no flags (no --quiet / --ignore-case); it only
+    # sets the exit status. Case-insensitivity comes from bracket classes.
+    if regexp '[uU][bB][uU][nN][tT][uU]' "$iso_name"; then set distro="ubuntu"
+    elif regexp '[aA][rR][cC][hH][lL][iI][nN][uU][xX]' "$iso_name"; then set distro="arch"
+    elif regexp '[aA][rR][cC][hH]-' "$iso_name"; then set distro="arch"
+    elif regexp '[dD][eE][bB][iI][aA][nN].*[lL][iI][vV][eE]' "$iso_name"; then set distro="debian-live"
+    elif regexp '[dD][eE][bB][iI][aA][nN]-[lL][iI][vV][eE]' "$iso_name"; then set distro="debian-live"
+    elif regexp '[dD][eE][bB][iI][aA][nN]' "$iso_name"; then set distro="debian"
+    elif regexp '[mM][aA][nN][jJ][aA][rR][oO]' "$iso_name"; then set distro="manjaro"
+    elif regexp '[fF][eE][dD][oO][rR][aA]' "$iso_name"; then set distro="fedora"
+    elif regexp '[cC][eE][nN][tT][oO][sS]-[sS][tT][rR][eE][aA][mM]' "$iso_name"; then set distro="centos_stream"
+    elif regexp '[cC][eE][nN][tT][oO][sS]_[sS][tT][rR][eE][aA][mM]' "$iso_name"; then set distro="centos_stream"
+    elif regexp '[cC][eE][nN][tT][oO][sS]' "$iso_name"; then set distro="centos"
+    elif regexp '[rR][oO][cC][kK][yY]' "$iso_name"; then set distro="rocky"
+    elif regexp '[aA][lL][mM][aA]' "$iso_name"; then set distro="alma"
+    elif regexp '[tT][uU][mM][bB][lL][eE][wW][eE][eE][dD]' "$iso_name"; then set distro="opensuse"
+    elif regexp '[lL][eE][aA][pP]' "$iso_name"; then set distro="opensuse"
+    elif regexp '[oO][pP][eE][nN][sS][uU][sS][eE]' "$iso_name"; then set distro="opensuse"
+    elif regexp '[kK][aA][lL][iI]' "$iso_name"; then set distro="kali"
+    elif regexp '[pP][aA][rR][rR][oO][tT]' "$iso_name"; then set distro="parrot"
+    elif regexp '[tT][aA][iI][lL][sS]' "$iso_name"; then set distro="tails"
+    elif regexp '[kK][nN][oO][pP][pP][iI][xX]' "$iso_name"; then set distro="knoppix"
+    elif regexp '[sS][yY][sS][tT][eE][mM][rR][eE][sS][cC][uU][eE]' "$iso_name"; then set distro="systemrescue"
+    elif regexp '[sS][yY][sS][tT][eE][mM]-[rR][eE][sS][cC][uU][eE]' "$iso_name"; then set distro="systemrescue"
+    elif regexp '[aA][lL][pP][iI][nN][eE]' "$iso_name"; then set distro="alpine"
+    elif regexp '[vV][oO][iI][dD]' "$iso_name"; then set distro="void"
+    elif regexp '[gG][eE][nN][tT][oO][oO]' "$iso_name"; then set distro="gentoo"
+    elif regexp '[sS][lL][aA][xX]' "$iso_name"; then set distro="slax"
+    elif regexp '[tT][iI][nN][yY][cC][oO][rR][eE]' "$iso_name"; then set distro="tinycore"
+    elif regexp '[cC][lL][oO][nN][eE][zZ][iI][lL][lL][aA]' "$iso_name"; then set distro="clonezilla"
+    elif regexp '[gG][pP][aA][rR][tT][eE][dD]' "$iso_name"; then set distro="gparted"
+    elif regexp '[mM][iI][nN][tT]' "$iso_name"; then set distro="mint"
+    elif regexp '[eE][lL][eE][mM][eE][nN][tT][aA][rR][yY]' "$iso_name"; then set distro="elementary"
+    elif regexp '[pP][oO][pP]-[oO][sS]' "$iso_name"; then set distro="popos"
+    elif regexp '[pP][oO][pP]_[oO][sS]' "$iso_name"; then set distro="popos"
     fi
 
     # --- Casper family (Ubuntu, Mint, elementary, Pop!_OS, Kali, Parrot, Tails) ---
-    if [ "$distro" = "ubuntu" ] || [ "$distro" = "mint" ] || [ "$distro" = "elementary" ] || [ "$distro" = "popos" ] || [ "$distro" = "kali" ] || [ "$distro" = "parrot" ] || [ "$distro" = "tails" ]; then
+    if regexp '^(ubuntu|mint|elementary|popos|kali|parrot|tails)$' "$distro"; then
         menuentry "$iso_name  [casper]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/casper/vmlinuz boot=casper iso-scan/filename=$iso_path quiet splash ---
             initrd (loop)/casper/initrd
         }
     # --- Live-boot family (Debian Live, Clonezilla, GParted) ---
-    elif [ "$distro" = "debian-live" ] || [ "$distro" = "clonezilla" ] || [ "$distro" = "gparted" ]; then
+    elif regexp '^(debian-live|clonezilla|gparted)$' "$distro"; then
         menuentry "$iso_name  [live-boot]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/live/vmlinuz boot=live components findiso=$iso_path quiet splash
@@ -634,7 +692,7 @@ function ds_iso_entry {
     # --- Debian netinst / DVD (chainload via loopback.cfg) ---
     elif [ "$distro" = "debian" ]; then
         menuentry "$iso_name  [debian chainload]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             if [ -f (loop)/boot/grub/loopback.cfg ]; then
@@ -648,7 +706,7 @@ function ds_iso_entry {
     # --- Arch Linux ---
     elif [ "$distro" = "arch" ]; then
         menuentry "$iso_name  [arch]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/arch/boot/x86_64/vmlinuz-linux img_dev=/dev/disk/by-uuid/$ds_payload_uuid img_loop=$iso_path
@@ -657,7 +715,7 @@ function ds_iso_entry {
     # --- Manjaro ---
     elif [ "$distro" = "manjaro" ]; then
         menuentry "$iso_name  [manjaro]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/boot/manjaro/x86_64/vmlinuz-x86_64 img_dev=/dev/disk/by-uuid/$ds_payload_uuid img_loop=$iso_path driver=free
@@ -666,17 +724,17 @@ function ds_iso_entry {
     # --- Fedora ---
     elif [ "$distro" = "fedora" ]; then
         menuentry "$iso_name  [fedora]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/isolinux/vmlinuz root=live:CDLABEL=Fedora rd.live.image iso-scan/filename=$iso_path
             initrd (loop)/isolinux/initrd.img
         }
     # --- RHEL family (CentOS Stream, Rocky, Alma) ---
-    elif [ "$distro" = "centos_stream" ] || [ "$distro" = "rocky" ] || [ "$distro" = "alma" ]; then
-        menuentry "$iso_name  [$distro]" "$iso_path" {
-            set iso_path="$1"
-            set dname="$2"
+    elif regexp '^(centos_stream|rocky|alma)$' "$distro"; then
+        menuentry "$iso_name  [$distro]" "$iso_path" "$distro" {
+            set iso_path="$2"
+            set dname="$3"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/isolinux/vmlinuz root=live:CDLABEL=${dname}-BaseOS-x86_64 rd.live.image iso-scan/filename=$iso_path
@@ -685,7 +743,7 @@ function ds_iso_entry {
     # --- CentOS (BIOS-era release) ---
     elif [ "$distro" = "centos" ]; then
         menuentry "$iso_name  [centos]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/isolinux/vmlinuz root=live:CDLABEL=CentOS-BaseOS-x86_64 rd.live.image iso-scan/filename=$iso_path
@@ -694,7 +752,7 @@ function ds_iso_entry {
     # --- openSUSE ---
     elif [ "$distro" = "opensuse" ]; then
         menuentry "$iso_name  [opensuse]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/boot/x86_64/loader/linux isoboot=$iso_path
@@ -703,7 +761,7 @@ function ds_iso_entry {
     # --- SystemRescue ---
     elif [ "$distro" = "systemrescue" ]; then
         menuentry "$iso_name  [systemrescue]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/sysresccd/boot/x86_64/vmlinuz img_label=$ds_payload_uuid img_loop=$iso_path archisobasedir=sysresccd
@@ -711,17 +769,23 @@ function ds_iso_entry {
         }
     # --- Alpine ---
     elif [ "$distro" = "alpine" ]; then
-        menuentry "$iso_name  [alpine]" "$iso_path" {
-            set iso_path="$1"
-            search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            loopback loop "$iso_path"
-            linux (loop)/boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage modloop=$iso_path/boot/modloop-lts alpine_dev=$iso_path iso-scan/filename=$iso_path
-            initrd (loop)/boot/initramfs-lts
+        # Alpine's initramfs (nlplug-findfs) only boots from a block device
+        # that carries the Alpine tree; it has no option to loop-mount an ISO
+        # file from another filesystem. Say so instead of dropping the user
+        # into Alpine's emergency shell.
+        menuentry "$iso_name  [alpine: not loop-bootable]" "$iso_path" {
+            echo "Alpine cannot boot from an ISO file on another filesystem:"
+            echo "its initramfs only searches block devices for its boot media."
+            echo "Write the ISO to its own USB stick (dd) instead, or extract it"
+            echo "to a FAT partition."
+            echo
+            echo "Press any key to return to the menu."
+            read
         }
     # --- Void Linux ---
     elif [ "$distro" = "void" ]; then
         menuentry "$iso_name  [void]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             linux (loop)/boot/vmlinuz iso-scan/filename=$iso_path root=live:CDLABEL=VOID_LIVE rd.live.image
@@ -730,7 +794,7 @@ function ds_iso_entry {
     # --- Unknown: fall back to loopback.cfg chainload ---
     else
         menuentry "$iso_name  [auto-chainload]" "$iso_path" {
-            set iso_path="$1"
+            set iso_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             loopback loop "$iso_path"
             if [ -f (loop)/boot/grub/loopback.cfg ]; then
@@ -752,30 +816,35 @@ function ds_iso_entry {
 # Args: $1 = rootfs_dir (full path), $2 = name (basename)
 # ============================================================================
 function ds_rootfs_entry {
+    # EXPERIMENTAL: the kernel mounts the whole payload partition as / and
+    # then runs init from the payload subdirectory, so the rootfs's own
+    # /lib, /etc... are NOT what the system sees. This only works for a
+    # rootfs whose initramfs knows how to switch_root into a subdirectory.
+    # ISO payloads are the supported path.
     set rdir="$1"
     set rname="$2"
 
     # Detect kernel type and emit the right menuentry
     if [ -f "$rdir/boot/vmlinuz-linux" ]; then
         # Arch-style kernel
-        menuentry "$rname  [arch-rootfs]" "$rdir" {
-            set rootfs_dir="$1"
+        menuentry "$rname  [arch-rootfs, experimental]" "$rdir" {
+            set rootfs_dir="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            linux ${rootfs_dir}/boot/vmlinuz-linux root=UUID=$ds_payload_uuid rw systemd.post_install=${rootfs_dir}
+            linux ${rootfs_dir}/boot/vmlinuz-linux root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
             initrd ${rootfs_dir}/boot/initramfs-linux.img
         }
     elif [ -f "$rdir/boot/vmlinuz" ]; then
         # Generic vmlinuz
-        menuentry "$rname  [rootfs]" "$rdir" {
-            set rootfs_dir="$1"
+        menuentry "$rname  [rootfs, experimental]" "$rdir" {
+            set rootfs_dir="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             linux ${rootfs_dir}/boot/vmlinuz root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
             initrd ${rootfs_dir}/boot/initrd.img
         }
     elif [ -f "$rdir/boot/bzImage" ]; then
         # Bare-metal Linux bzImage
-        menuentry "$rname  [linux-rootfs]" "$rdir" {
-            set rootfs_dir="$1"
+        menuentry "$rname  [linux-rootfs, experimental]" "$rdir" {
+            set rootfs_dir="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             linux ${rootfs_dir}/boot/bzImage root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
         }
@@ -795,12 +864,15 @@ echo "    Partition UUID: $ds_payload_uuid"
 echo "  ===================================================="
 echo ""
 
-# --- Scan ISOs (case-insensitive extension match) ---
-for f in /payloads/isos/*.[iI][sS][oO]; do
+# --- Scan ISOs ---
+# GRUB wildcards have no [..] classes (a bracket pattern never matches and
+# comes back literally), so each extension case is listed; patterns that
+# match nothing stay literal and are dropped by the -f test.
+for f in /payloads/isos/*.iso /payloads/isos/*.ISO /payloads/isos/*.Iso; do
     if [ -f "$f" ]; then
         # Try to extract basename via regexp; fall back to full path
         set basename=""
-        regexp --set=basename=1 '\([^/]*\)$' "$f"
+        regexp --set=1:basename '([^/]*)$' "$f"
         if [ -z "$basename" ]; then
             set basename="$f"
         fi
@@ -812,7 +884,7 @@ done
 for d in /payloads/rootfs/*; do
     if [ -d "$d" ]; then
         set rname=""
-        regexp --set=rname=1 '\([^/]*\)$' "$d"
+        regexp --set=1:rname '([^/]*)$' "$d"
         if [ -z "$rname" ]; then
             set rname="$d"
         fi
@@ -821,15 +893,15 @@ for d in /payloads/rootfs/*; do
 done
 
 # --- Scan raw disk images (experimental) ---
-for f in /payloads/images/*.[iI][mM][gG]; do
+for f in /payloads/images/*.img /payloads/images/*.IMG; do
     if [ -f "$f" ]; then
         set basename=""
-        regexp --set=basename=1 '\([^/]*\)$' "$f"
+        regexp --set=1:basename '([^/]*)$' "$f"
         if [ -z "$basename" ]; then
             set basename="$f"
         fi
         menuentry "$basename  [raw image - experimental]" "$f" {
-            set img_path="$1"
+            set img_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             echo "Raw disk image booting is experimental."
             echo "Path: $img_path"
@@ -841,15 +913,15 @@ for f in /payloads/images/*.[iI][mM][gG]; do
     fi
 done
 
-for f in /payloads/images/*.[rR][aA][wW]; do
+for f in /payloads/images/*.raw /payloads/images/*.RAW; do
     if [ -f "$f" ]; then
         set basename=""
-        regexp --set=basename=1 '\([^/]*\)$' "$f"
+        regexp --set=1:basename '([^/]*)$' "$f"
         if [ -z "$basename" ]; then
             set basename="$f"
         fi
         menuentry "$basename  [raw image - experimental]" "$f" {
-            set img_path="$1"
+            set img_path="$2"
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
             echo "Raw disk image booting is experimental."
             echo "Path: $img_path"
@@ -864,9 +936,12 @@ if [ -f /boot/grub/custom.cfg ]; then
 fi
 
 # --- Utility entries ---
-menuentry "Drop to GRUB command line" {
-    configfile (cmdpath)
-}
+# (Press 'c' at the menu for a GRUB command line.)
+if [ "$grub_platform" = "efi" ]; then
+    menuentry "UEFI firmware settings" {
+        fwsetup
+    }
+fi
 
 menuentry "Reboot system" {
     reboot
@@ -984,8 +1059,11 @@ scan_payloads() {
         local n=0
         case "$kind" in
             file)
-                # shellcheck disable=SC2206
-                local -a globs=($flags)
+                # read -ra splits on spaces WITHOUT glob expansion; an unquoted
+                # ($flags) expanded '*.iso' against the CWD and, with nullglob,
+                # left the pattern list empty so nothing was ever counted.
+                local -a globs
+                read -ra globs <<<"$flags"
                 local g f
                 for g in "${globs[@]}"; do
                     for f in "$base"/$g; do
@@ -1121,8 +1199,11 @@ list_payloads() {
         # Step-down discovery: build the candidate list, skip if empty.
         case "$kind" in
             file)
-                # shellcheck disable=SC2206  # intentional word-splitting on glob list
-                local -a globs=($flags)
+                # read -ra splits on spaces WITHOUT glob expansion; an unquoted
+                # ($flags) expanded '*.iso' against the CWD and, with nullglob,
+                # left the pattern list empty so nothing was ever counted.
+                local -a globs
+                read -ra globs <<<"$flags"
                 local g f
                 for g in "${globs[@]}"; do
                     for f in "$base"/$g; do
@@ -1148,11 +1229,13 @@ list_payloads() {
                 size="$(du -h "$m" | cut -f1)"
             fi
             printf '    %-50s %s\n' "$(basename "$m")" "$size"
-            ((found++))
+            found=$((found + 1))   # ((found++)) returns 1 when found==0 and kills the script under set -e
         done
     done
 
-    (( found == 0 )) && printf '  %s(empty)%s\n' "$C_DIM" "$C_NC"
+    if (( found == 0 )); then
+        printf '  %s(empty)%s\n' "$C_DIM" "$C_NC"
+    fi
     echo
 }
 
@@ -1233,6 +1316,15 @@ ${C_BOLD}COMMANDS:${C_NC}
 
     shell  <device>
         Mount the payload + ESP partitions and drop into a helper shell.
+        The partitions stay mounted after the shell exits.
+
+    mount  <device>
+        Mount the payload partition at \$MOUNT_BASE/payload and the ESP at
+        \$MOUNT_BASE/payload/boot/efi, and leave them mounted (used by the
+        GUI before it reads or writes files on the drive).
+
+    umount <device>
+        Unmount everything this tool mounted for <device>.
 
     clean  <device>
         DANGER: wipe the partition table and all signatures on <device>.
@@ -1240,8 +1332,10 @@ ${C_BOLD}COMMANDS:${C_NC}
 ${C_BOLD}ENVIRONMENT (override as needed):${C_NC}
     ESP_SIZE_MB       ESP partition size in MiB            (default: 512)
     BIOS_BOOT_SIZE_MB BIOS boot partition size in MiB      (default: 1)
+    PAYLOAD_SIZE_MB   Payload partition size in MiB; 0 =   (default: 0)
+                      use all remaining disk space
     PAYLOAD_LABEL     ext4 filesystem label                (default: DRIVESTAGE)
-    ESP_LABEL         FAT32 ESP label                      (default: DRIVESTAGE-EFI)
+    ESP_LABEL         FAT32 ESP label, max 11 chars        (default: DSTAGE-EFI)
     MOUNT_BASE        Mount prefix                         (default: /mnt/drivestage)
     CONF_FILE         Optional config file to source       (default: /etc/drivestage.conf)
     ASSUME_YES        Set to 1 to skip confirmation prompts
@@ -1249,6 +1343,9 @@ ${C_BOLD}ENVIRONMENT (override as needed):${C_NC}
 ${C_BOLD}EXAMPLES:${C_NC}
     # Provision a fresh USB drive at /dev/sdb (one-time)
     sudo $0 setup /dev/sdb
+
+    # Provision with a fixed 8 GiB payload partition (remainder unallocated)
+    sudo env PAYLOAD_SIZE_MB=8192 $0 setup /dev/sdb
 
     # Provision + deploy an initial ISO in one go
     sudo $0 setup /dev/sdb ./ubuntu-24.04.iso
@@ -1296,11 +1393,12 @@ main() {
 
     case "$cmd" in
         -h|--help|help) usage; exit 0 ;;
-        -V|--version) echo "drivestage 0.4.0"; exit 0 ;;
+        -V|--version) echo "drivestage 0.5.1"; exit 0 ;;
     esac
 
     check_root "$cmd"
     check_commands
+    check_labels
 
     # Prevent concurrent invocations from racing on mount/unmount/partition operations
     exec 9>/var/lock/drivestage.lock
@@ -1323,9 +1421,23 @@ main() {
     fi
     CURRENT_DISK="$disk"
 
-    # Cleanup trap: unmount our mountpoints on exit/interrupt.
-    # shellcheck disable=SC2154  # rc is assigned inside the trap eval.
-    trap 'rc=$?; [[ -n "$CURRENT_DISK" ]] && unmount_all "$CURRENT_DISK" 2>/dev/null || true; exit $rc' EXIT INT TERM
+    # Cleanup trap: unmount our mountpoints on exit; INT/TERM exit
+    # immediately so Ctrl-C is never deferred behind long-running children
+    # or a slow cleanup path.
+    _cleanup_done=0
+    cleanup_on_exit() {
+        local rc=$?
+        trap - EXIT INT TERM
+        (( _cleanup_done )) && exit "$rc"
+        _cleanup_done=1
+        if [[ -n "$CURRENT_DISK" && "${KEEP_MOUNTED:-0}" != 1 ]]; then
+            unmount_all "$CURRENT_DISK" 2>/dev/null || true
+        fi
+        exit "$rc"
+    }
+    trap cleanup_on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     case "$cmd" in
         setup)
@@ -1368,7 +1480,18 @@ main() {
             list_payloads "$payload_mnt"
             ;;
         shell)
+            KEEP_MOUNTED=1
             open_shell "$disk"
+            ;;
+        mount)
+            KEEP_MOUNTED=1
+            local mounts
+            mounts="$(mount_all "$disk")"
+            printf '%s\n' "$mounts"
+            ;;
+        umount|unmount)
+            unmount_all "$disk"
+            log_info "All DriveStage mounts on $disk released."
             ;;
         clean)
             clean_drive "$disk"

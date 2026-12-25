@@ -128,7 +128,8 @@ impl BlockDevice {
         self.children.iter().find(|c| {
             // lsblk doesn't show partition type codes; we rely on fstype + label
             c.fstype.as_deref() == Some("vfat")
-                && (c.label.as_deref() == Some("DRIVESTAGE-EFI")
+                && (c.label.as_deref() == Some("DSTAGE-EFI")
+                    || c.label.as_deref() == Some("DRIVESTAGE-EFI")
                     || c.label.as_deref() == Some("EFI System")
                     || c.label.as_deref() == Some("ESP")
                     || c.name.ends_with('1'))

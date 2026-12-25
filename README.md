@@ -107,16 +107,21 @@ self-contained file.
 # Provision a USB drive (one-time)
 sudo ./scripts/blkstage.sh setup /dev/sdX
 
-# Drop ISOs into the mounted payloads directory — no scan command required
-cp ubuntu-24.04.iso /mnt/drivestage/payload/payloads/isos/
-cp archlinux-2026.08.01-x86_64.iso /mnt/drivestage/payload/payloads/isos/
+# Copy ISOs onto the drive — no scan command required
+sudo ./scripts/blkstage.sh deploy /dev/sdX ubuntu-24.04.iso
+sudo ./scripts/blkstage.sh deploy /dev/sdX archlinux-2026.08.01-x86_64.iso
+
+# Or mount it and copy by hand (every other command unmounts when it exits)
+sudo ./scripts/blkstage.sh mount /dev/sdX
+sudo cp debian-live-12.5.0-amd64-gnome.iso /mnt/drivestage/payload/payloads/isos/
+sudo ./scripts/blkstage.sh umount /dev/sdX
 
 # Eject and boot — GRUB auto-discovers
-sudo umount /mnt/drivestage/payload
 sudo eject /dev/sdX
 ```
 
-Six subcommands: `setup`, `deploy`, `scan`, `list`, `shell`, `clean`.
+Eight subcommands: `setup`, `deploy`, `scan`, `list`, `shell`, `mount`,
+`umount`, `clean`.
 Run `./scripts/blkstage.sh --help` for the full reference.
 
 ### GUI — the Rust companion (drivestage-gui)
@@ -141,7 +146,7 @@ See [`gui/README.md`](gui/README.md) for build and usage instructions.
 3. **Safe by default.** The engine refuses to touch the OS disk and requires typed confirmation for destructive operations.
 4. **Single-file engine.** The bash script is one self-contained file. Dependencies are standard Linux utilities.
 5. **Optional GUI.** The Rust app is a thin wrapper. The engine operates standalone.
-6. **Multiple bootloader support.** GRUB2 by default; systemd-boot, Limine, and rEFInd available via the GUI.
+6. **Multiple bootloader support.** GRUB2 by default and the only loader that boots deployed ISOs; systemd-boot, Limine and rEFInd can be installed from the GUI but are experimental (they cannot loop-mount ISO files).
 
 ## Requirements
 

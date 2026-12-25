@@ -37,10 +37,18 @@ impl Bootloader {
     pub fn label(self) -> &'static str {
         match self {
             Bootloader::Grub2 => "GRUB2 (BIOS + UEFI)",
-            Bootloader::SystemdBoot => "systemd-boot (UEFI only)",
-            Bootloader::Limine => "Limine (BIOS + UEFI)",
-            Bootloader::Refind => "rEFInd (UEFI only)",
+            Bootloader::SystemdBoot => "systemd-boot (UEFI only, experimental)",
+            Bootloader::Limine => "Limine (BIOS + UEFI, experimental)",
+            Bootloader::Refind => "rEFInd (UEFI only, experimental)",
         }
+    }
+
+    /// Only GRUB2 can loop-mount ISO files, so only GRUB2 boots the
+    /// payloads DriveStage deploys. The others install, but the entries
+    /// generated for them point at kernels inside ISOs that they cannot
+    /// open (and systemd-boot cannot read the ext4 payload partition).
+    pub fn is_experimental(self) -> bool {
+        !matches!(self, Bootloader::Grub2)
     }
 
     pub fn short_name(self) -> &'static str {
@@ -73,10 +81,10 @@ impl Bootloader {
 
     pub fn description(self) -> &'static str {
         match self {
-            Bootloader::Grub2 => "Mature, universal. Required for BIOS systems. Comprehensive feature set.",
-            Bootloader::SystemdBoot => "Modern, minimal UEFI-only bootloader. Reads .efi entries from ESP. Pairs well with UKIs.",
-            Bootloader::Limine => "Modern BIOS+UEFI bootloader with a clean config syntax and fast boot. Newer project.",
-            Bootloader::Refind => "Graphical UEFI boot manager. Auto-scans .efi files. Great for multi-OS setups.",
+            Bootloader::Grub2 => "Recommended. The only loader here that boots ISO files directly (loopback); auto-scans payloads at boot.",
+            Bootloader::SystemdBoot => "EXPERIMENTAL: cannot open ISO files or the ext4 payload partition, so deployed ISOs will not boot.",
+            Bootloader::Limine => "EXPERIMENTAL: cannot loop-mount ISO files; generated entries do not boot deployed ISOs.",
+            Bootloader::Refind => "EXPERIMENTAL: cannot loop-mount ISO files; generated entries do not boot deployed ISOs.",
         }
     }
 
@@ -146,6 +154,10 @@ pub async fn install(
         on_line_arc(line);
     };
 
+    // Step 0: everything below writes to the drive's partitions; make sure
+    // they are mounted where `req` says (the engine unmounts on exit).
+    crate::core::payload::mount_drive(sudo, &req.target_disk).await?;
+
     // Step 1: GRUB2 dispatches to its dedicated dual-target helper.
     if req.bootloader == Bootloader::Grub2 {
         return install_grub2(sudo, req, &log_buf).await;
@@ -195,6 +207,8 @@ async fn install_grub2(
             "--boot-directory",
             req.boot_mount.as_str(),
             "--removable",
+            // never add a boot entry to the HOST's firmware NVRAM
+            "--no-nvram",
             "--recheck",
         ];
         code = sudo.run_streaming(&argv, |_: String| {}).await?;
@@ -319,7 +333,10 @@ async fn generate_and_write_configs(sudo: &SudoSession, req: &InstallRequest) ->
 /// Derive the payload partition device path from a whole-disk path.
 /// /dev/sda -> /dev/sda3, /dev/nvme0n1 -> /dev/nvme0n1p3
 fn derive_payload_partition(disk: &str) -> String {
-    if disk.starts_with("/dev/nvme") || disk.starts_with("/dev/mmcblk") {
+    if disk.starts_with("/dev/nvme")
+        || disk.starts_with("/dev/mmcblk")
+        || disk.starts_with("/dev/loop")
+    {
         format!("{}p3", disk)
     } else {
         format!("{}3", disk)

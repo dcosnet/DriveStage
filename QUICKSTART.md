@@ -53,7 +53,7 @@ sudo pacman -S --needed \
 ### From the tarball
 
 ```bash
-tar xzf drivestage-0.4.0.tar.gz
+tar xzf drivestage-0.5.1.tar.gz
 cd drivestage
 chmod +x scripts/blkstage.sh
 ```

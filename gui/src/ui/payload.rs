@@ -13,7 +13,7 @@ use iced::{Alignment, Command, Element, Font, Length, Padding};
 use std::path::PathBuf;
 
 use crate::core::{
-    deploy_payload, error::Result, list_payloads, BlockDevice, Payload, PayloadKind, SudoSession,
+    deploy_payload, list_payloads, BlockDevice, Payload, PayloadKind, SudoSession,
 };
 use crate::theme::Palette;
 
@@ -57,10 +57,12 @@ impl PayloadPage {
                     self.refreshing = true;
                     let sudo_clone = sudo.clone();
                     let dev = d.path.to_string_lossy().into_owned();
-                    let mount = payload_mount_for(d);
+                    let mount = crate::core::payload::PAYLOAD_MOUNT;
                     let effect: super::Effect<PayloadMessage> = Box::pin(async move {
-                        let _ = ensure_mounted(&sudo_clone, &dev).await;
-                        match list_payloads(&mount).await {
+                        if let Err(e) = crate::core::payload::mount_drive(&sudo_clone, &dev).await {
+                            return PayloadMessage::DeployFinished(Err(e.to_string()));
+                        }
+                        match list_payloads(mount).await {
                             Ok(payloads) => PayloadMessage::PayloadsLoaded(payloads),
                             Err(e) => PayloadMessage::DeployFinished(Err(e.to_string())),
                         }
@@ -69,8 +71,13 @@ impl PayloadPage {
                 }
             }
             PayloadMessage::PayloadsLoaded(p) => {
+                let count = p.len();
                 self.payloads = p;
                 self.refreshing = false;
+                self.error = None;
+                if self.selected.map(|i| i >= count).unwrap_or(false) {
+                    self.selected = None;
+                }
             }
             PayloadMessage::Select(i) => self.selected = Some(i),
             PayloadMessage::AddFilesClick => {
@@ -103,7 +110,7 @@ impl PayloadPage {
                     None => return (None, None),
                 };
                 let sudo = sudo.clone();
-                let _first_name = paths
+                let first_name = paths
                     .first()
                     .map(|p| {
                         p.file_name()
@@ -111,6 +118,9 @@ impl PayloadPage {
                             .unwrap_or_default()
                     })
                     .unwrap_or_default();
+                self.deploying = true;
+                self.error = None;
+                self.deploy_progress = format!("Deploying {}...", first_name);
                 let effect: super::Effect<PayloadMessage> = Box::pin(async move {
                     for p in &paths {
                         if let Err(e) =
@@ -198,21 +208,25 @@ impl PayloadPage {
         let actions = row![
             button(text("Refresh").size(13.0))
                 .on_press(PayloadMessage::Refresh)
-                .padding(Padding::new(8.0)),
-            button(text("Add files...").size(13.0))
-                .on_press(PayloadMessage::AddFilesClick)
-                .padding(Padding::new(8.0)),
+                .padding(Padding::new(8.0))
+                .style(super::widgets::secondary()),
             button(
-                text("Delete")
+                text("Add files...")
                     .size(13.0)
-                    .style(iced::theme::Text::Color(Palette::DANGER))
+                    .style(iced::theme::Text::Color(Palette::BG_DEEP))
             )
-            .on_press(PayloadMessage::DeleteSelected)
-            .padding(Padding::new(8.0)),
+            .on_press(PayloadMessage::AddFilesClick)
+            .padding(Padding::new(8.0))
+            .style(super::widgets::primary()),
+            button(text("Delete").size(13.0))
+                .on_press_maybe(self.selected.map(|_| PayloadMessage::DeleteSelected))
+                .padding(Padding::new(8.0))
+                .style(super::widgets::destructive()),
             widget::horizontal_space(),
             button(text("Eject").size(13.0))
                 .on_press(PayloadMessage::Eject)
-                .padding(Padding::new(8.0)),
+                .padding(Padding::new(8.0))
+                .style(super::widgets::secondary()),
         ]
         .spacing(8.0)
         .align_items(Alignment::Center);
@@ -294,32 +308,17 @@ impl PayloadPage {
             .size(11.0)
             .style(iced::theme::Text::Color(Palette::FG_MUTED));
 
-        let bg = if is_selected {
-            Palette::BG_HOVER
-        } else {
-            Palette::BG_SURFACE
-        };
-        let border = if is_selected {
-            Palette::ACCENT
-        } else {
-            Palette::BORDER_DIM
-        };
-
-        container(
-            row![kind_box, name, widget::horizontal_space(), size,]
-                .spacing(10.0)
-                .align_items(Alignment::Center)
-                .padding(Padding::new(8.0)),
+        // Whole row is a button so payloads are selectable (feeds Delete).
+        button(
+            container(
+                row![kind_box, name, widget::horizontal_space(), size,]
+                    .spacing(10.0)
+                    .align_items(Alignment::Center),
+            )
+            .padding(Padding::new(8.0)),
         )
-        .style(move |_t: &iced::Theme| widget::container::Appearance {
-            background: Some(iced::Background::Color(bg)),
-            border: iced::Border {
-                color: border,
-                width: 1.0,
-                radius: 3.0.into(),
-            },
-            ..Default::default()
-        })
+        .on_press(PayloadMessage::Select(i))
+        .style(super::widgets::device_card(is_selected))
         .width(Length::Fill)
         .into()
     }
@@ -332,35 +331,4 @@ fn is_safe_payload_path(path: &str) -> bool {
     path.starts_with(MOUNT_BASE) && !path.contains("/..") && !path.contains("\\")
 }
 
-fn payload_mount_for(d: &BlockDevice) -> String {
-    // Convention: payload partition is partition 3
-    let dev = d.path.to_string_lossy();
-    let _p3 = if dev.starts_with("/dev/nvme") || dev.starts_with("/dev/mmcblk") {
-        format!("{}p3", dev)
-    } else {
-        format!("{}3", dev)
-    };
-    // Default mount base used by the bash script
-    "/mnt/drivestage/payload".to_string()
-}
 
-async fn ensure_mounted(sudo: &SudoSession, dev: &str) -> Result<()> {
-    let p3 = if dev.starts_with("/dev/nvme") || dev.starts_with("/dev/mmcblk") {
-        format!("{}p3", dev)
-    } else {
-        format!("{}3", dev)
-    };
-    let mountpoint = "/mnt/drivestage/payload";
-    let _ = tokio::fs::create_dir_all(mountpoint).await;
-    // Check if already mounted
-    let already = sudo
-        .run_capture(&["findmnt", "-n", "-o", "TARGET", &p3])
-        .await;
-    match already {
-        Ok(out) if !out.trim().is_empty() => return Ok(()),
-        _ => {}
-    }
-    let argv = ["mount", p3.as_str(), mountpoint];
-    let _ = sudo.run_streaming(&argv, |_| {}).await;
-    Ok(())
-}
