@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+Verified on loop devices and in QEMU: `test_loop_device.sh` (17 checks),
+`test_qemu_boot.sh` (a rootfs payload boots under SeaBIOS, OVMF UEFI, and
+OVMF through systemd-boot), the GUI's end-to-end runner test
+(`live_engine_flow`) and the edge-case runs listed in `QA_REPORT.md`.
+
+### Added
+- Root filesystem payloads boot. `deploy` and `scan` build a DriveStage initramfs per rootfs on the host (host busybox plus the storage/ext4 modules of the rootfs's own kernel); it mounts the payload partition by UUID, bind-mounts the directory and switch_roots into it. GRUB entries come from `<dir>/.drivestage/boot.cfg`; unprepared directories show as "[rootfs: not prepared]" with instructions. Extra kernel arguments: `<dir>/.drivestage/cmdline`, appended to `rw`
+- `bootloader <device> <grub|systemd-boot|limine|refind>`: systemd-boot, Limine (8+) and rEFInd become the UEFI menu with one entry that chainloads the DriveStage GRUB at `/EFI/drivestage/grubx64.efi`; `grub` switches back. BIOS boot always stays GRUB. `setup` takes `UEFI_MENU` for the same choice
+- `status <device>`: installed UEFI loader, BIOS loader, chainload GRUB and grub.cfg as key=value lines
+- GUI helper commands: `inventory` (TSV payload list), `remove` (one payload, confined to the payload folders), `read-custom` / `write-custom` (custom.cfg, checked with `grub-script-check`, installed atomically)
+- `DS_PROGRESS=1` prints `@@progress N T label` step lines; `deploy` reports rsync progress
+- `GRUB_UEFI` / `GRUB_BIOS` select the GRUB targets; `NO_COLOR` disables colour
+- `.tar.bz2` rootfs tarballs; a tarball with a single top-level directory is extracted without it; a tarball newer than its extraction is extracted again
+- `scripts/test_qemu_boot.sh`: builds a test rootfs from a host kernel and boots it from a DriveStage loop image in QEMU (BIOS, UEFI, UEFI via systemd-boot); also checks that `cmdline` arguments reach the kernel
+- GUI: engine-driven setup with step progress and Cancel; payload queue for dropped and picked files with copy progress and Cancel; delete confirmation; UEFI menu page with live drive status; menu editor shows `grub-script-check` messages; diagnostics partitions table with UUIDs and SMART status bits explained; device list refreshes every 3 s while idle; closing the window cancels a running job and waits for cleanup
+- GUI privilege detection: root, passwordless sudo, or a password prompt that is checked before use and reports a wrong password
+- `DRIVESTAGE_ALLOW_LOOP=1` lists loop devices in the GUI (testing with image files)
+
+### Changed
+- Disk images are stored and listed, not booted: a whole-disk image needs its own partition table and bootloader, which a menu entry cannot start. The menu shows them in one information entry with a `dd` hint, and `deploy` says so
+- The engine refuses any disk with a system mount or active swap on any partition or stacked device (LUKS, LVM), and before wiping refuses open LUKS/LVM/RAID/multipath holders and unmounts the disk's other mounts
+- Flushing is scoped to the drive (`sync -f` on its filesystem, `blockdev --flushbufs`) instead of a global `sync`, which could stall for minutes behind unrelated host I/O
+- `parted` is optional: the partition table is re-read with `partprobe`, else `partx -u`, else `blockdev --rereadpt`
+- The GUI runs every drive operation through the engine; its own partitioning, GRUB and config-writing code is gone (`core/config_gen.rs` removed)
+- The GUI finds the engine at `$DRIVESTAGE_SH`, `/usr/lib/drivestage/blkstage.sh`, or writes its built-in copy to a private 0700 directory; it never searches the current directory
+- Install prefix `/usr` (`make install`: `/usr/bin/drivestage`, `/usr/bin/drivestage-gui`, `/usr/lib/drivestage/blkstage.sh`)
+- Minimum Rust 1.88; unused dependencies removed (anyhow, sysinfo, tokio-stream, uuid, once_cell, regex); iced and iced_aw build with only the features used
+- The drive README describes rootfs, tarballs and images as they behave; the unused `payloads/overlay/` folder is no longer created
+- Help text, README, QUICKSTART, BLOG, gui/README, SECURITY and CONTRIBUTING rewritten against the code
+
+### Fixed
+- Ctrl-C or SIGTERM during `deploy` could leave rsync running detached and the drive mounted; children now run in their own process group, are stopped and reaped, the partial file is removed and the drive unmounted (exit 130/143)
+- A world-writable `/etc/drivestage.conf` (mode 646/606) passed the safety check and was sourced as root; group- or other-writable files and symlinks are refused
+- A failure inside `$(...)` did not stop the engine (bash does not pass `set -e` into command substitutions): when the payload mount failed, the ESP was mounted at the host's `/boot/efi` (empty path + `/boot/efi`). The engine sets `inherit_errexit` (bash 4.4+ is required now) and the ESP mount refuses any payload path that is not a mounted directory
+- Operating on one drive unmounted another drive left mounted with `mount`/`shell` (the shared mountpoint was unmounted unconditionally); only the drive's own mounts are released now, and the engine refuses to mount over a mountpoint that holds another drive, naming it
+- The concurrent-run message advised deleting the lock file, which would let two runs proceed at once; the lock is released by the kernel when its holder exits
+- `rootfs` kernel lookup failed `deploy` under `set -e` when a rootfs had no kernel
+- `inventory` and `list` split filenames containing spaces
+- `read-custom` exited 1 on a drive without custom.cfg; a comment-only custom.cfg was rejected by `grub-script-check` ("contains no commands")
+- `Makefile`: `install` looked for the GUI binary in `gui/target` (the workspace builds into `target/`); `dist` depended on a stale `gui/Cargo.lock`
+- GUI: wrapping every page in a scrollable crashed the software renderer; only Setup scrolls, and it scrolls to the progress bar when a run starts
+- GUI: the "saved" badge showed before anything was loaded; symbol glyphs render in the monospace font
+- CI: MSRV job used Rust 1.75 (the dependencies need 1.88); Dependabot watched `/gui` instead of the workspace lockfile
+
 ## [0.5.1] - 2026-12-18
 
 Verified end to end on a loop device and in QEMU (OVMF UEFI and SeaBIOS):

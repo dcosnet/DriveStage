@@ -13,13 +13,14 @@ members = ["gui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Jeremy Anderson <info@dcos.net>"]
 repository = "https://git.dcos.net/dcosnet/DriveStage"
 homepage = "https://dcos.net"
-description = "A Linux-native toolkit for building DriveStage drives — bash engine + optional Rust GUI"
+description = "Linux toolkit for building DriveStage multi-boot drives: bash engine and Rust GUI"
 keywords = ["usb", "boot", "grub", "uefi", "drivestage"]
 categories = ["development-tools", "hardware-support"]
 

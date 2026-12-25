@@ -1,11 +1,6 @@
-//! Shared widget styling helpers for the dark tech utility theme.
-//!
-//! Design principles applied (from ui-ux-pro-max-skill):
-//! - Hover micro-interaction: 150-200ms, subtle lift (1px), brightness shift
-//! - Touch target size: minimum 44px (enforced via padding in view functions)
-//! - Focus states: visible border on all interactive elements
-//! - Consistent border radius: 6px for cards, 4px for buttons
-//! - Semantic color tokens: primary/secondary/destructive/positive/branded
+//! Shared button styles: primary, secondary, destructive,
+//! branded, and the selectable card used for devices and payloads. Hover
+//! lightens, press darkens, disabled dims.
 
 use crate::theme::Palette;
 use iced::widget::button::{Appearance, StyleSheet};
@@ -136,10 +131,6 @@ pub fn destructive() -> iced::theme::Button {
         Palette::DANGER,
         Palette::BG_DEEP,
     )))
-}
-
-pub fn positive() -> iced::theme::Button {
-    iced::theme::Button::Custom(Box::new(SolidButton::new(Palette::OK, Palette::BG_DEEP)))
 }
 
 pub fn branded(color: Color) -> iced::theme::Button {

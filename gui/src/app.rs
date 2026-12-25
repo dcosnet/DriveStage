@@ -1,21 +1,25 @@
 //! Main application state, Message enum, update + view functions.
 
 use iced::widget::{self, button, column, container, row, scrollable, text};
-use iced::{Alignment, Color, Command, Element, Font, Length, Padding, Theme};
-use std::future::Future;
-use std::pin::Pin;
+use iced::{
+    event, window, Alignment, Color, Command, Element, Event, Font, Length, Padding, Subscription,
+    Theme,
+};
+use std::time::Duration;
+use zeroize::Zeroizing;
 
-use crate::core::{self, BlockDevice, SudoSession};
+use crate::core::engine::EngineEvent;
+use crate::core::{self, BlockDevice, Privilege, SudoSession};
 use crate::theme::Palette;
-use crate::ui;
-
-/// Type alias for an async effect returned by page update functions.
-pub type Effect = Pin<Box<dyn Future<Output = core::Result<()>> + Send>>;
+use crate::ui::{self, Ctx};
 
 /// Top-level app state.
 pub struct App {
     pub sudo: SudoSession,
-    pub sudo_password: String,
+    pub privilege: Privilege,
+    pub sudo_password: Zeroizing<String>,
+    pub auth_error: Option<String>,
+    pub authenticating: bool,
 
     pub tab: Tab,
 
@@ -34,6 +38,8 @@ pub struct App {
 
     pub password_prompt_open: bool,
     pub about_open: bool,
+    /// The window was asked to close while a job ran: close once it stops.
+    pub closing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,20 +55,24 @@ pub enum Tab {
 pub enum Message {
     TabChanged(Tab),
     RefreshDevices,
+    Tick,
     DevicesLoaded(Vec<BlockDevice>),
     SelectDevice(usize),
+    PrivilegeChecked(Privilege),
     SudoPasswordChanged(String),
     SudoPasswordSubmitted,
+    AuthFinished(Result<(), String>),
     SudoPasswordCancelled,
     OpenPasswordPrompt,
     ClearSudo,
     OpenAbout,
     CloseAbout,
-    Log(String),
-    OperationStarted(String),
-    OperationFinished(Result<(), String>),
     Error(String),
     DismissError,
+    FileHovered,
+    FilesHoveredLeft,
+    FileDropped(std::path::PathBuf),
+    CloseRequested,
 
     SetupMsg(ui::SetupMessage),
     PayloadMsg(ui::PayloadMessage),
@@ -71,11 +81,34 @@ pub enum Message {
     DiagnosticsMsg(ui::DiagnosticsMessage),
 }
 
+impl Message {
+    /// Messages that run something as root.
+    fn needs_root(&self) -> bool {
+        match self {
+            Message::SetupMsg(m) => m.needs_root(),
+            Message::PayloadMsg(m) => m.needs_root(),
+            Message::BootloaderMsg(m) => m.needs_root(),
+            Message::MenuEditorMsg(m) => m.needs_root(),
+            Message::DiagnosticsMsg(m) => m.needs_root(),
+            _ => false,
+        }
+    }
+
+    fn engine_event(&self) -> Option<&EngineEvent> {
+        match self {
+            Message::SetupMsg(ui::SetupMessage::Engine(e))
+            | Message::PayloadMsg(ui::PayloadMessage::Engine(e))
+            | Message::BootloaderMsg(ui::BootloaderMessage::Engine(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogLine {
     pub text: String,
     pub level: LogLevel,
-    pub ts: chrono::DateTime<chrono::Utc>,
+    pub ts: chrono::DateTime<chrono::Local>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +117,35 @@ pub enum LogLevel {
     Success,
     Warn,
     Error,
+}
+
+/// Engine log prefixes: "[+]" done, "[!]" warning, "[-]" error.
+pub fn classify(line: &str) -> LogLevel {
+    let t = line.trim_start();
+    if t.starts_with("[-]") {
+        LogLevel::Error
+    } else if t.starts_with("[!]") {
+        LogLevel::Warn
+    } else if t.starts_with("[+]") {
+        LogLevel::Success
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn check_privilege(sudo: &SudoSession) -> Command<Message> {
+    let sudo = sudo.clone();
+    Command::perform(
+        async move { sudo.privilege().await },
+        Message::PrivilegeChecked,
+    )
+}
+
+fn list_devices() -> Command<Message> {
+    Command::perform(core::list_block_devices(), |res| match res {
+        Ok(devs) => Message::DevicesLoaded(devs),
+        Err(e) => Message::Error(format!("Reading block devices failed: {}", e)),
+    })
 }
 
 impl iced::Application for App {
@@ -95,289 +157,130 @@ impl iced::Application for App {
     fn new(_flags: Self::Flags) -> (Self, Command<Message>) {
         let app = App {
             sudo: SudoSession::new(),
-            sudo_password: String::new(),
+            privilege: Privilege::None,
+            sudo_password: Zeroizing::new(String::new()),
+            auth_error: None,
+            authenticating: false,
             tab: Tab::Setup,
             devices: Vec::new(),
             selected_device: None,
-            scanning: false,
+            scanning: true,
             last_error: None,
             log_lines: Vec::new(),
-            setup: ui::SetupPage::default(),
+            setup: ui::SetupPage::new(),
             payload_mgr: ui::PayloadPage::default(),
             diagnostics: ui::DiagnosticsPage::default(),
             bootloader_page: ui::BootloaderPage::default(),
             menu_editor: ui::MenuEditorPage::default(),
             password_prompt_open: false,
             about_open: false,
+            closing: false,
         };
-        (app, Command::perform(async {}, |_| Message::RefreshDevices))
+        let cmd = Command::batch([list_devices(), check_privilege(&app.sudo)]);
+        (app, cmd)
     }
 
     fn title(&self) -> String {
-        "DriveStage — Linux GUI".into()
+        format!("DriveStage {}", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn theme(&self) -> Theme {
+        crate::theme::build_theme()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let events = event::listen_with(|ev, _status| match ev {
+            Event::Window(_, window::Event::FileHovered(_)) => Some(Message::FileHovered),
+            Event::Window(_, window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+            Event::Window(_, window::Event::FileDropped(p)) => Some(Message::FileDropped(p)),
+            Event::Window(_, window::Event::CloseRequested) => Some(Message::CloseRequested),
+            _ => None,
+        });
+        // Hot-plug: re-read the device list while nothing runs.
+        if self.busy() || self.scanning {
+            events
+        } else {
+            Subscription::batch([
+                events,
+                iced::time::every(Duration::from_secs(3)).map(|_| Message::Tick),
+            ])
+        }
     }
 
     fn update(&mut self, msg: Message) -> Command<Message> {
-        match msg {
-            Message::TabChanged(t) => {
-                self.tab = t;
-                match self.tab {
-                    Tab::Payloads => {
-                        return Command::perform(async {}, |_| {
-                            Message::PayloadMsg(ui::PayloadMessage::Refresh)
-                        })
-                    }
-                    Tab::Diagnostics => {
-                        if let Some(d) = self.selected_disk() {
-                            let path = d.path.to_string_lossy().into_owned();
-                            return Command::perform(async move { path }, |p| {
-                                Message::DiagnosticsMsg(ui::DiagnosticsMessage::RefreshRequested(p))
-                            });
-                        }
-                    }
-                    Tab::Bootloader => {
-                        if let Some(d) = self.selected_disk() {
-                            let p = d.path.to_string_lossy().into_owned();
-                            return Command::perform(async move { p }, |p| {
-                                Message::BootloaderMsg(ui::BootloaderMessage::RefreshStatus(p))
-                            });
-                        }
-                    }
-                    Tab::MenuEditor => {
-                        return Command::perform(async {}, |_| {
-                            Message::MenuEditorMsg(ui::MenuEditorMessage::Load)
-                        })
-                    }
-                    _ => {}
+        if msg.needs_root() && !self.privilege.can_run() {
+            self.password_prompt_open = true;
+            self.auth_error = None;
+            self.push_log(
+                "Authenticate first: this action runs as root.",
+                LogLevel::Warn,
+            );
+            return Command::none();
+        }
+        if let Some(ev) = msg.engine_event() {
+            match ev {
+                EngineEvent::Log(line) => self.push_log(line, classify(line)),
+                EngineEvent::Done(Ok(())) => self.push_log("Job finished.", LogLevel::Success),
+                EngineEvent::Done(Err(e)) if e == core::engine::CANCELLED => {
+                    self.push_log("Job stopped.", LogLevel::Warn)
                 }
-            }
-            Message::RefreshDevices => {
-                self.scanning = true;
-                let sudo = self.sudo.clone();
-                return Command::perform(
-                    async move { core::list_block_devices(&sudo).await },
-                    |res| match res {
-                        Ok(devs) => Message::DevicesLoaded(devs),
-                        Err(e) => Message::Error(e.to_string()),
-                    },
-                );
-            }
-            Message::DevicesLoaded(devs) => {
-                // Re-select the same physical device after a refresh (the
-                // index shifts when drives are plugged in or removed).
-                let prev_path = self
-                    .selected_device
-                    .and_then(|i| self.devices.get(i))
-                    .map(|d| d.path.clone());
-                self.devices = filter_safe_devices(devs);
-                self.scanning = false;
-                self.selected_device = prev_path.and_then(|p| {
-                    self.devices.iter().position(|d| d.path == p)
-                });
-                self.push_log(
-                    &format!("Found {} removable device(s)", self.devices.len()),
-                    LogLevel::Info,
-                );
-            }
-            Message::SelectDevice(i) => {
-                self.selected_device = Some(i);
-                if let Some(d) = self.devices.get(i) {
-                    self.push_log(
-                        &format!("Selected: {} ({})", d.path.display(), d.size_human()),
-                        LogLevel::Info,
-                    );
-                }
-            }
-            Message::SudoPasswordChanged(pw) => {
-                self.sudo_password = pw;
-            }
-            Message::SudoPasswordSubmitted => {
-                let pw = self.sudo_password.clone();
-                self.password_prompt_open = false;
-                let sudo = self.sudo.clone();
-                return Command::perform(
-                    async move {
-                        sudo.set_password(pw).await;
-                    },
-                    |_| Message::RefreshDevices,
-                );
-            }
-            Message::SudoPasswordCancelled => {
-                self.password_prompt_open = false;
-                self.sudo_password.clear();
-            }
-            Message::OpenPasswordPrompt => {
-                self.password_prompt_open = true;
-            }
-            Message::ClearSudo => {
-                let sudo = self.sudo.clone();
-                self.sudo_password.clear();
-                return Command::perform(
-                    async move { sudo.clear().await },
-                    |_| Message::RefreshDevices,
-                );
-            }
-            Message::OpenAbout => {
-                self.about_open = true;
-            }
-            Message::CloseAbout => {
-                self.about_open = false;
-            }
-            Message::Log(line) => {
-                let level = if line.contains("[ERROR]") || line.contains("error") {
-                    LogLevel::Error
-                } else if line.contains("[WARN]") || line.contains("warning") {
-                    LogLevel::Warn
-                } else if line.contains("done") || line.contains("[+]") {
-                    LogLevel::Success
-                } else {
-                    LogLevel::Info
-                };
-                self.push_log(&line, level);
-            }
-            Message::OperationStarted(name) => {
-                self.push_log(&format!("--- Starting: {} ---", name), LogLevel::Info);
-            }
-            Message::OperationFinished(res) => match res {
-                Ok(()) => self.push_log("--- Operation completed ---", LogLevel::Success),
-                Err(e) => {
-                    self.push_log(&format!("Operation failed: {}", e), LogLevel::Error);
+                EngineEvent::Done(Err(e)) => {
+                    let e = e.clone();
+                    self.push_log(&format!("Job failed: {}", e), LogLevel::Error);
                     self.last_error = Some(e);
                 }
-            },
-            Message::Error(e) => {
-                self.push_log(&e, LogLevel::Error);
-                self.last_error = Some(e);
-                self.scanning = false;
-            }
-            Message::DismissError => {
-                self.last_error = None;
-            }
-
-            Message::SetupMsg(m) => {
-                let disk = self.selected_disk().cloned();
-                let finished = matches!(m, ui::SetupMessage::SetupComplete(_));
-                let (cmd, effect) = self.setup.update(m, disk.as_ref(), &self.sudo);
-                let mut cmds = Vec::new();
-                if let Some(effect) = effect {
-                    cmds.push(Command::perform(effect, Message::SetupMsg));
-                }
-                if let Some(cmd) = cmd {
-                    cmds.push(cmd.map(Message::SetupMsg));
-                }
-                if finished {
-                    // Drive layout changed — refresh the device list.
-                    cmds.push(Command::perform(async {}, |_| Message::RefreshDevices));
-                }
-                if !cmds.is_empty() {
-                    return Command::batch(cmds);
-                }
-            }
-            Message::PayloadMsg(m) => {
-                let disk = self.selected_disk().cloned();
-                let (cmd, effect) = self.payload_mgr.update(m, disk.as_ref(), &self.sudo);
-                if let Some(effect) = effect {
-                    return Command::perform(effect, Message::PayloadMsg);
-                }
-                if let Some(cmd) = cmd {
-                    return cmd.map(Message::PayloadMsg);
-                }
-            }
-            Message::BootloaderMsg(m) => {
-                let disk = self.selected_disk().cloned();
-                let (cmd, effect) = self.bootloader_page.update(m, disk.as_ref(), &self.sudo);
-                if let Some(effect) = effect {
-                    return Command::perform(effect, Message::BootloaderMsg);
-                }
-                if let Some(cmd) = cmd {
-                    return cmd.map(Message::BootloaderMsg);
-                }
-            }
-            Message::MenuEditorMsg(m) => {
-                let disk = self.selected_disk().cloned();
-                let (cmd, effect) = self.menu_editor.update(m, disk.as_ref(), &self.sudo);
-                if let Some(effect) = effect {
-                    return Command::perform(effect, Message::MenuEditorMsg);
-                }
-                if let Some(cmd) = cmd {
-                    return cmd.map(Message::MenuEditorMsg);
-                }
-            }
-            Message::DiagnosticsMsg(m) => {
-                let disk = self.selected_disk().cloned();
-                let (cmd, effect) = self.diagnostics.update(m, disk.as_ref(), &self.sudo);
-                if let Some(effect) = effect {
-                    return Command::perform(effect, Message::DiagnosticsMsg);
-                }
-                if let Some(cmd) = cmd {
-                    return cmd.map(Message::DiagnosticsMsg);
-                }
+                _ => {}
             }
         }
-        Command::none()
+        let done = matches!(msg.engine_event(), Some(EngineEvent::Done(_)));
+        let logged = self.log_lines.len();
+        let mut cmd = self.dispatch(msg);
+        if self.log_lines.len() != logged || self.log_lines.len() == LOG_LIMIT {
+            cmd = Command::batch([
+                cmd,
+                scrollable::snap_to(log_scroll_id(), scrollable::RelativeOffset::END),
+            ]);
+        }
+        if done {
+            let mut cmds = vec![cmd, list_devices()];
+            if self.closing && !self.busy() {
+                cmds.push(window::close(window::Id::MAIN));
+            }
+            return Command::batch(cmds);
+        }
+        cmd
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let header = self.view_header();
-        let tabs = self.view_tabs();
+        let ctx = self.ctx();
         let content = match self.tab {
-            Tab::Setup => {
-                let d = self.selected_disk().cloned();
-                self.setup.view(d.as_ref()).map(Message::SetupMsg)
-            }
-            Tab::Payloads => {
-                let d = self.selected_disk().cloned();
-                self.payload_mgr.view(d.as_ref()).map(Message::PayloadMsg)
-            }
-            Tab::Bootloader => {
-                let d = self.selected_disk().cloned();
-                self.bootloader_page
-                    .view(d.as_ref())
-                    .map(Message::BootloaderMsg)
-            }
-            Tab::MenuEditor => {
-                let d = self.selected_disk().cloned();
-                self.menu_editor
-                    .view(d.as_ref())
-                    .map(Message::MenuEditorMsg)
-            }
-            Tab::Diagnostics => {
-                let d = self.selected_disk().cloned();
-                self.diagnostics
-                    .view(d.as_ref())
-                    .map(Message::DiagnosticsMsg)
-            }
+            Tab::Setup => self.setup.view(&ctx).map(Message::SetupMsg),
+            Tab::Payloads => self.payload_mgr.view(&ctx).map(Message::PayloadMsg),
+            Tab::Bootloader => self.bootloader_page.view(&ctx).map(Message::BootloaderMsg),
+            Tab::MenuEditor => self.menu_editor.view(&ctx).map(Message::MenuEditorMsg),
+            Tab::Diagnostics => self.diagnostics.view(&ctx).map(Message::DiagnosticsMsg),
         };
         let error_banner: Element<Message> = match &self.last_error {
             Some(e) => self.view_error_banner(e),
             None => row!().into(),
         };
-        let log_panel = self.view_log_panel();
 
         let main = column![
-            header,
-            tabs,
+            self.view_header(),
+            self.view_tabs(),
             error_banner,
-            row![
-                self.view_device_panel(),
-                container(content)
-                    .padding(Padding::new(20.0))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            ]
-            .spacing(0)
-            .width(Length::Fill)
-            .height(Length::Fill),
-            log_panel,
+            row![self.view_device_panel(), self.view_page(content),]
+                .spacing(0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            self.view_log_panel(),
         ]
         .spacing(0);
 
         if self.password_prompt_open {
-            let prompt = self.view_password_modal();
-            iced_aw::modal(main, Some(prompt)).into()
+            iced_aw::modal(main, Some(self.view_password_modal())).into()
         } else if self.about_open {
-            let about = self.view_about_modal();
-            iced_aw::modal(main, Some(about)).into()
+            iced_aw::modal(main, Some(self.view_about_modal())).into()
         } else {
             main.into()
         }
@@ -385,14 +288,275 @@ impl iced::Application for App {
 }
 
 impl App {
+    /// The tall Setup page scrolls as a whole; the other pages fill the
+    /// height and scroll their own lists.
+    fn view_page<'a>(&self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let padded = container(content)
+            .padding(Padding::new(20.0))
+            .width(Length::Fill);
+        if self.tab == Tab::Setup {
+            container(scrollable(padded).id(ui::setup::scroll_id()))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            padded.height(Length::Fill).into()
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.setup.is_running()
+            || self.payload_mgr.is_running()
+            || self.bootloader_page.is_running()
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            disk: self.selected_disk(),
+            sudo: &self.sudo,
+            busy: self.busy(),
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        self.setup.cancel();
+        self.payload_mgr.cancel();
+        self.bootloader_page.cancel();
+    }
+
+    fn disk_changed(&mut self) {
+        self.payload_mgr.disk_changed();
+        self.bootloader_page.disk_changed();
+        self.diagnostics.disk_changed();
+    }
+
+    /// The command that loads the current tab's data, when it needs root
+    /// only if privileges are available (no password prompt on tab switch).
+    fn load_tab(&self) -> Command<Message> {
+        if self.selected_disk().is_none() {
+            return Command::none();
+        }
+        let msg = match self.tab {
+            Tab::Payloads => Message::PayloadMsg(ui::PayloadMessage::Refresh),
+            Tab::Bootloader => Message::BootloaderMsg(ui::BootloaderMessage::RefreshStatus),
+            Tab::MenuEditor if self.menu_editor.loaded_disk.is_none() => {
+                Message::MenuEditorMsg(ui::MenuEditorMessage::Load)
+            }
+            _ => return Command::none(),
+        };
+        if !self.privilege.can_run() || self.busy() {
+            return Command::none();
+        }
+        Command::perform(async {}, move |_| msg.clone())
+    }
+
+    fn dispatch(&mut self, msg: Message) -> Command<Message> {
+        match msg {
+            Message::TabChanged(t) => {
+                self.tab = t;
+                return self.load_tab();
+            }
+            Message::RefreshDevices | Message::Tick => {
+                if msg_is_manual(&msg) {
+                    self.scanning = true;
+                }
+                return list_devices();
+            }
+            Message::DevicesLoaded(devs) => {
+                let manual = self.scanning;
+                self.scanning = false;
+                let prev_path = self.selected_disk().map(|d| d.path.clone());
+                let before: Vec<_> = self.devices.iter().map(|d| d.path.clone()).collect();
+                self.devices = devs.into_iter().filter(core::disk::candidate).collect();
+                let after: Vec<_> = self.devices.iter().map(|d| d.path.clone()).collect();
+                self.selected_device = prev_path
+                    .as_ref()
+                    .and_then(|p| self.devices.iter().position(|d| &d.path == p));
+                if let (Some(p), None) = (&prev_path, self.selected_device) {
+                    self.push_log(&format!("{} was removed.", p.display()), LogLevel::Warn);
+                    if self.busy() {
+                        self.push_log("The running job will fail and stop.", LogLevel::Warn);
+                    }
+                    self.disk_changed();
+                }
+                if manual || before != after {
+                    self.push_log(
+                        &format!("Found {} removable device(s)", self.devices.len()),
+                        LogLevel::Info,
+                    );
+                }
+            }
+            Message::SelectDevice(i) => {
+                if self.busy() || self.selected_device == Some(i) {
+                    return Command::none();
+                }
+                self.selected_device = Some(i);
+                self.disk_changed();
+                if let Some(d) = self.devices.get(i) {
+                    let line = format!("Selected: {} ({})", d.path.display(), d.size_human());
+                    self.push_log(&line, LogLevel::Info);
+                }
+                return self.load_tab();
+            }
+            Message::PrivilegeChecked(p) => {
+                let was = self.privilege;
+                self.privilege = p;
+                if !was.can_run() && p.can_run() {
+                    return self.load_tab();
+                }
+            }
+            Message::SudoPasswordChanged(pw) => self.sudo_password = Zeroizing::new(pw),
+            Message::SudoPasswordSubmitted => {
+                if self.authenticating || self.sudo_password.is_empty() {
+                    return Command::none();
+                }
+                self.authenticating = true;
+                self.auth_error = None;
+                let pw = std::mem::replace(&mut self.sudo_password, Zeroizing::new(String::new()));
+                let sudo = self.sudo.clone();
+                return Command::perform(
+                    async move { sudo.authenticate(pw).await.map_err(|e| e.to_string()) },
+                    Message::AuthFinished,
+                );
+            }
+            Message::AuthFinished(res) => {
+                self.authenticating = false;
+                match res {
+                    Ok(()) => {
+                        self.password_prompt_open = false;
+                        self.push_log("Authenticated.", LogLevel::Success);
+                        return check_privilege(&self.sudo);
+                    }
+                    Err(e) => self.auth_error = Some(e),
+                }
+            }
+            Message::SudoPasswordCancelled => {
+                self.password_prompt_open = false;
+                self.sudo_password = Zeroizing::new(String::new());
+                self.auth_error = None;
+            }
+            Message::OpenPasswordPrompt => {
+                self.password_prompt_open = true;
+                self.auth_error = None;
+            }
+            Message::ClearSudo => {
+                self.sudo.clear();
+                self.sudo_password = Zeroizing::new(String::new());
+                self.push_log("Stored password cleared.", LogLevel::Info);
+                return check_privilege(&self.sudo);
+            }
+            Message::OpenAbout => self.about_open = true,
+            Message::CloseAbout => self.about_open = false,
+            Message::Error(e) => {
+                self.push_log(&e, LogLevel::Error);
+                self.last_error = Some(e);
+                self.scanning = false;
+            }
+            Message::DismissError => self.last_error = None,
+            Message::FileHovered => {
+                self.payload_mgr.hovering = true;
+            }
+            Message::FilesHoveredLeft => {
+                self.payload_mgr.hovering = false;
+            }
+            Message::FileDropped(p) => {
+                self.tab = Tab::Payloads;
+                let msg = Message::PayloadMsg(ui::PayloadMessage::FileDropped(p));
+                if !self.privilege.can_run() {
+                    self.payload_mgr.hovering = false;
+                    self.password_prompt_open = true;
+                    self.push_log("Authenticate, then drop the files again.", LogLevel::Warn);
+                    return Command::none();
+                }
+                return self.dispatch(msg);
+            }
+            Message::CloseRequested => {
+                if self.busy() {
+                    self.closing = true;
+                    self.push_log("Stopping the running job before closing…", LogLevel::Warn);
+                    self.cancel_all();
+                } else {
+                    return window::close(window::Id::MAIN);
+                }
+            }
+
+            Message::SetupMsg(m) => {
+                let ctx = self.ctx_owned();
+                return self
+                    .setup
+                    .update(m, &ctx.as_ctx(&self.sudo))
+                    .map(Message::SetupMsg);
+            }
+            Message::PayloadMsg(m) => {
+                let ctx = self.ctx_owned();
+                return self
+                    .payload_mgr
+                    .update(m, &ctx.as_ctx(&self.sudo))
+                    .map(Message::PayloadMsg);
+            }
+            Message::BootloaderMsg(m) => {
+                let ctx = self.ctx_owned();
+                return self
+                    .bootloader_page
+                    .update(m, &ctx.as_ctx(&self.sudo))
+                    .map(Message::BootloaderMsg);
+            }
+            Message::MenuEditorMsg(m) => {
+                let ctx = self.ctx_owned();
+                return self
+                    .menu_editor
+                    .update(m, &ctx.as_ctx(&self.sudo))
+                    .map(Message::MenuEditorMsg);
+            }
+            Message::DiagnosticsMsg(m) => {
+                let ctx = self.ctx_owned();
+                return self
+                    .diagnostics
+                    .update(m, &ctx.as_ctx(&self.sudo))
+                    .map(Message::DiagnosticsMsg);
+            }
+        }
+        Command::none()
+    }
+
+    /// A copy of the context that does not borrow the pages, so a page can
+    /// be updated mutably while it reads the context.
+    fn ctx_owned(&self) -> OwnedCtx {
+        OwnedCtx {
+            disk: self.selected_disk().cloned(),
+            busy: self.busy(),
+        }
+    }
+}
+
+struct OwnedCtx {
+    disk: Option<BlockDevice>,
+    busy: bool,
+}
+
+impl OwnedCtx {
+    fn as_ctx<'a>(&'a self, sudo: &'a SudoSession) -> Ctx<'a> {
+        Ctx {
+            disk: self.disk.as_ref(),
+            sudo,
+            busy: self.busy,
+        }
+    }
+}
+
+fn msg_is_manual(m: &Message) -> bool {
+    matches!(m, Message::RefreshDevices)
+}
+
+impl App {
     fn push_log(&mut self, text: &str, level: LogLevel) {
         self.log_lines.push(LogLine {
             text: text.to_string(),
             level,
-            ts: chrono::Utc::now(),
+            ts: chrono::Local::now(),
         });
-        if self.log_lines.len() > 500 {
-            let drop_n = self.log_lines.len() - 500;
+        if self.log_lines.len() > LOG_LIMIT {
+            let drop_n = self.log_lines.len() - LOG_LIMIT;
             self.log_lines.drain(0..drop_n);
         }
     }
@@ -421,8 +585,8 @@ impl App {
                 "Scanning for drives…"
             } else {
                 "No removable drives found.\n\nOnly removable USB / SD devices are \
-                 listed — internal disks are hidden for safety.\n\nPlug in a drive \
-                 and press Refresh."
+                 listed; internal disks and disks holding system filesystems are \
+                 hidden for safety.\n\nPlug in a drive: the list updates by itself."
             };
             container(
                 text(msg)
@@ -445,19 +609,23 @@ impl App {
                 .into()
         };
 
-        container(column![header, body].spacing(10.0).padding(Padding::new(10.0)))
-            .style(|_t: &iced::Theme| container::Appearance {
-                background: Some(iced::Background::Color(Palette::BG_DEEP)),
-                border: iced::Border {
-                    color: Palette::BORDER_DIM,
-                    width: 1.0,
-                    radius: 0.0.into(),
-                },
-                ..Default::default()
-            })
-            .width(Length::Fixed(320.0))
-            .height(Length::Fill)
-            .into()
+        container(
+            column![header, body]
+                .spacing(10.0)
+                .padding(Padding::new(10.0)),
+        )
+        .style(|_t: &iced::Theme| container::Appearance {
+            background: Some(iced::Background::Color(Palette::BG_DEEP)),
+            border: iced::Border {
+                color: Palette::BORDER_DIM,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(Length::Fixed(320.0))
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_device_card(&self, i: usize, d: &BlockDevice) -> Element<'_, Message> {
@@ -496,7 +664,7 @@ impl App {
 
         button(container(inner).padding(Padding::new(10.0)))
             .width(Length::Fill)
-            .on_press(Message::SelectDevice(i))
+            .on_press_maybe((!self.busy()).then_some(Message::SelectDevice(i)))
             .style(super::ui::widgets::device_card(selected))
             .into()
     }
@@ -506,10 +674,9 @@ impl App {
             row![
                 text("⚠")
                     .size(14.0)
+                    .font(Font::MONOSPACE)
                     .style(iced::theme::Text::Color(Palette::DANGER)),
-                text(err.to_string())
-                    .size(12.0)
-                    .width(Length::Fill),
+                text(err.to_string()).size(12.0).width(Length::Fill),
                 button(text("Dismiss").size(11.0))
                     .on_press(Message::DismissError)
                     .padding(iced::Padding {
@@ -548,17 +715,12 @@ impl App {
             .size(11.0)
             .style(iced::theme::Text::Color(Palette::FG_MUTED));
 
-        let status_dot = if self.sudo.has_password_sync() {
-            "● ROOT"
-        } else {
-            "○ USER"
-        };
-        let status_color = if self.sudo.has_password_sync() {
+        let status_color = if self.privilege.can_run() {
             Palette::OK
         } else {
             Palette::WARN
         };
-        let status = text(status_dot)
+        let status = text(self.privilege.label())
             .size(11.0)
             .font(Font::MONOSPACE)
             .style(status_color);
@@ -588,26 +750,24 @@ impl App {
                 .style(super::ui::widgets::secondary())
         };
 
-        let elevate_btn = if self.sudo.has_password_sync() {
-            button(text("Clear sudo").size(13.0))
+        let pad = iced::Padding {
+            top: 10.0,
+            bottom: 10.0,
+            left: 12.0,
+            right: 12.0,
+        };
+        let elevate_btn: Element<Message> = match self.privilege {
+            Privilege::Password => button(text("Clear password").size(13.0))
                 .on_press(Message::ClearSudo)
-                .padding(iced::Padding {
-                    top: 10.0,
-                    bottom: 10.0,
-                    left: 12.0,
-                    right: 12.0,
-                })
+                .padding(pad)
                 .style(super::ui::widgets::secondary())
-        } else {
-            button(text("Authenticate").size(13.0))
+                .into(),
+            Privilege::None => button(text("Authenticate").size(13.0))
                 .on_press(Message::OpenPasswordPrompt)
-                .padding(iced::Padding {
-                    top: 10.0,
-                    bottom: 10.0,
-                    left: 12.0,
-                    right: 12.0,
-                })
+                .padding(pad)
                 .style(super::ui::widgets::primary())
+                .into(),
+            Privilege::Root | Privilege::Passwordless => row!().into(),
         };
 
         let about_btn = button(text("About").size(13.0))
@@ -701,7 +861,10 @@ impl App {
             .log_lines
             .iter()
             .rev()
-            .take(8)
+            .take(200)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
             .map(|l| {
                 let color = match l.level {
                     LogLevel::Info => Palette::FG_MUTED,
@@ -725,19 +888,23 @@ impl App {
             })
             .collect();
 
-        container(column(lines).spacing(2.0).padding(Padding::new(8.0)))
-            .style(|_t: &iced::Theme| container::Appearance {
-                background: Some(iced::Background::Color(Palette::BG_SURFACE)),
-                border: iced::Border {
-                    color: Palette::BORDER_DIM,
-                    width: 0.0,
-                    radius: 0.0.into(),
-                },
-                ..Default::default()
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(140.0))
-            .into()
+        container(
+            scrollable(column(lines).spacing(2.0).padding(Padding::new(8.0)))
+                .id(log_scroll_id())
+                .width(Length::Fill),
+        )
+        .style(|_t: &iced::Theme| container::Appearance {
+            background: Some(iced::Background::Color(Palette::BG_SURFACE)),
+            border: iced::Border {
+                color: Palette::BORDER_DIM,
+                width: 0.0,
+                radius: 0.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(140.0))
+        .into()
     }
 
     /// Password prompt overlay — the only way to feed the sudo session on
@@ -748,13 +915,14 @@ impl App {
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
         let desc = text(
-            "Enter your password to run privileged disk operations.\nThe password \
-             stays in memory for this session only and is wiped on Clear sudo.",
+            "Enter your password to run privileged disk operations.\nsudo checks it \
+             now; it stays in memory for this session only and is wiped on Clear \
+             password or exit.",
         )
         .size(12.0)
         .style(iced::theme::Text::Color(Palette::FG_MUTED));
 
-        let input = widget::text_input("Password", &self.sudo_password)
+        let input = widget::text_input("Password", self.sudo_password.as_str())
             .secure(true)
             .on_input(Message::SudoPasswordChanged)
             .on_submit(Message::SudoPasswordSubmitted)
@@ -772,11 +940,15 @@ impl App {
             })
             .style(super::ui::widgets::secondary());
         let submit_btn = button(
-            text("Unlock")
-                .size(13.0)
-                .style(iced::theme::Text::Color(Palette::BG_DEEP)),
+            text(if self.authenticating {
+                "Checking…"
+            } else {
+                "Unlock"
+            })
+            .size(13.0)
+            .style(iced::theme::Text::Color(Palette::BG_DEEP)),
         )
-        .on_press(Message::SudoPasswordSubmitted)
+        .on_press_maybe((!self.authenticating).then_some(Message::SudoPasswordSubmitted))
         .padding(iced::Padding {
             top: 8.0,
             bottom: 8.0,
@@ -786,9 +958,17 @@ impl App {
         .style(super::ui::widgets::primary());
 
         container(
-            column![title, desc, input, row![widget::horizontal_space(), cancel_btn, submit_btn]
-                .spacing(8.0)
-                .align_items(Alignment::Center)]
+            column![
+                title,
+                desc,
+                input,
+                text(self.auth_error.clone().unwrap_or_default())
+                    .size(12.0)
+                    .style(iced::theme::Text::Color(Palette::DANGER)),
+                row![widget::horizontal_space(), cancel_btn, submit_btn]
+                    .spacing(8.0)
+                    .align_items(Alignment::Center)
+            ]
             .spacing(14.0)
             .padding(iced::Padding {
                 top: 24.0,
@@ -821,11 +1001,11 @@ impl App {
             .size(22.0)
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
-        let version = text("0.5.1")
+        let version = text(env!("CARGO_PKG_VERSION"))
             .size(13.0)
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::FG_MUTED));
-        let close_btn = button(text("×").size(18.0))
+        let close_btn = button(text("×").size(18.0).font(Font::MONOSPACE))
             .on_press(Message::CloseAbout)
             .padding(iced::Padding {
                 top: 4.0,
@@ -933,9 +1113,22 @@ impl App {
     }
 }
 
-/// Filter to only show removable devices that are safe to wipe (excluding OS disks).
-fn filter_safe_devices(devs: Vec<BlockDevice>) -> Vec<BlockDevice> {
-    devs.into_iter()
-        .filter(|d| d.is_whole_disk() && d.is_removable() && core::is_disk_safe_to_wipe(d))
-        .collect()
+const LOG_LIMIT: usize = 500;
+
+fn log_scroll_id() -> scrollable::Id {
+    scrollable::Id::new("log")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_lines_are_classified() {
+        assert_eq!(classify("[-] Refusing: x"), LogLevel::Error);
+        assert_eq!(classify("[!] Free space low"), LogLevel::Warn);
+        assert_eq!(classify("[+] Done. 'a.iso' deployed."), LogLevel::Success);
+        assert_eq!(classify("[*] Copying a.iso"), LogLevel::Info);
+        assert_eq!(classify("an error happened inside a name"), LogLevel::Info);
+    }
 }

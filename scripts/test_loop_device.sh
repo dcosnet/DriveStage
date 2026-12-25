@@ -18,7 +18,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DS_SCRIPT="${SCRIPT_DIR}/blkstage.sh"
-TEST_IMG="/tmp/ds-test-usb.img"
+TEST_IMG="${TEST_IMG:-/tmp/ds-test-usb.img}"
 LOOP_DEV=""
 SPARSE_SIZE="4G"
 

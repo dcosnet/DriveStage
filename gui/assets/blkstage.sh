@@ -20,6 +20,11 @@
 #   shell    <device>          Mount partitions and open a helper shell
 #   mount    <device>          Mount payload + ESP and leave them mounted
 #   umount   <device>          Release all DriveStage mounts on <device>
+#   bootloader <device> <grub|systemd-boot|limine|refind>
+#                              Pick the UEFI menu (non-GRUB menus chainload
+#                              the DriveStage GRUB, which boots the ISOs)
+#   status   <device>          Report the installed UEFI and BIOS loaders
+#   inventory/remove/read-custom/write-custom  GUI helpers (see --help)
 #   clean    <device>          Wipe partition table (DESTRUCTIVE)
 #
 # Usage:
@@ -27,14 +32,17 @@
 #   sudo ./blkstage.sh deploy /dev/sdX ./ubuntu-24.04.iso
 #   sudo ./blkstage.sh scan   /dev/sdX
 #
-# Requires: bash 4+, parted, sfdisk, mkfs.fat, mkfs.ext4, grub2/grub-efi,
-#           rsync, tar, blkid, findmnt
+# Requires: bash 4.4+, util-linux (sfdisk, wipefs, blkid, findmnt, lsblk,
+#           blockdev), mkfs.fat, mkfs.ext4, grub-install, rsync, tar, udevadm
 #
 # Author: Jeremy Anderson <info@dcos.net>
 # License: MIT
 # ============================================================================
 
 set -euo pipefail
+# Make a failure (including die) inside $(...) stop the caller as well:
+# many helpers return paths through command substitution.
+shopt -s inherit_errexit
 shopt -s nullglob
 shopt -s extglob
 
@@ -47,12 +55,24 @@ PAYLOAD_LABEL="${PAYLOAD_LABEL:-DRIVESTAGE}"
 ESP_LABEL="${ESP_LABEL:-DSTAGE-EFI}"
 MOUNT_BASE="${MOUNT_BASE:-/mnt/drivestage}"
 CONF_FILE="${CONF_FILE:-/etc/drivestage.conf}"
+GRUB_UEFI="${GRUB_UEFI:-1}"
+GRUB_BIOS="${GRUB_BIOS:-1}"
+UEFI_MENU="${UEFI_MENU:-grub}"
+DS_PROGRESS="${DS_PROGRESS:-0}"
+DS_VERSION="0.6.0"
 
-# Load optional config (with ownership/mode safety check)
+# EFI path (on the ESP) of the GRUB that the systemd-boot, Limine and rEFInd
+# menus chainload. Only GRUB can loop-mount ISO files, so every UEFI menu
+# ends up here.
+DS_GRUB_EFI="EFI/drivestage/grubx64.efi"
+
+# Load the optional config only when it is a regular file (not a symlink)
+# owned by root and not writable by group or others: it runs as root.
 if [[ -r "$CONF_FILE" ]]; then
     _owner="$(stat -c %u "$CONF_FILE" 2>/dev/null || echo 1)"
     _mode="$(stat -c %a "$CONF_FILE" 2>/dev/null || echo 777)"
-    if [[ "$_owner" -eq 0 && "$_mode" =~ ^6[04][0-9]$ ]]; then
+    if [[ -f "$CONF_FILE" && ! -L "$CONF_FILE" && "$_owner" == 0 \
+          && "$_mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$_mode & 8#022) == 0 )); then
         # shellcheck disable=SC1090  # CONF_FILE is intentionally dynamic; validated above.
         source "$CONF_FILE"
     else
@@ -64,7 +84,7 @@ fi
 # ----------------------------------------------------------------------------
 # Logging / pretty output
 # ----------------------------------------------------------------------------
-if [[ -t 1 ]]; then
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     C_RED=$'\033[0;31m'; C_GREEN=$'\033[0;32m'; C_YELLOW=$'\033[1;33m'
     C_BLUE=$'\033[0;34m'; C_BOLD=$'\033[1m';    C_DIM=$'\033[2m';  C_NC=$'\033[0m'
 else
@@ -80,6 +100,51 @@ log_dim()   { printf '%s%s%s\n' "$C_DIM" "$*" "$C_NC"; }
 die()  { log_error "$*"; exit 1; }
 abort(){ log_error "$*"; exit 130; }
 
+# Machine-readable progress for the GUI (DS_PROGRESS=1): "@@progress N T label".
+progress() {
+    [[ "$DS_PROGRESS" == 1 ]] && printf '@@progress %s %s %s\n' "$1" "$2" "$3"
+    return 0
+}
+
+# Run a long child (rsync, tar) in the background and wait for it, so an
+# INT/TERM trap runs at once instead of bash deferring it until the child
+# finishes. setsid gives the child its own process group: rsync forks helper
+# processes, and stop_child signals and waits for all of them, so no process
+# keeps a file open on the drive when cleanup unmounts it.
+_ds_child=""
+run_child() {
+    local rc=0
+    setsid "$@" &
+    _ds_child=$!
+    wait "$_ds_child" || rc=$?
+    _ds_child=""
+    return "$rc"
+}
+
+stop_child() {
+    # Every background job, not only $_ds_child: a signal that lands between
+    # "setsid ... &" and "_ds_child=$!" must still stop the new child.
+    local -a pids
+    # shellcheck disable=SC2207
+    pids=($(jobs -p))
+    [[ -n "$_ds_child" ]] && pids+=("$_ds_child")
+    (( ${#pids[@]} )) || return 0
+    local p wd
+    for p in "${pids[@]}"; do
+        kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+    done
+    # Reap them; a watchdog kills whatever ignores TERM for 10 seconds.
+    ( sleep 10; for p in "${pids[@]}"; do kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done ) &
+    wd=$!
+    for p in "${pids[@]}"; do
+        wait "$p" 2>/dev/null || true
+    done
+    kill "$wd" 2>/dev/null || true
+    wait "$wd" 2>/dev/null || true
+    _ds_child=""
+    return 0
+}
+
 # ----------------------------------------------------------------------------
 # Pre-flight checks
 # ----------------------------------------------------------------------------
@@ -88,9 +153,9 @@ check_root() {
 }
 
 # Filesystem labels are validated before anything touches the disk:
-# FAT32 allows at most 11 characters, ext4 at most 16 bytes. An over-long
-# ESP label used to make mkfs.fat fail half-way through setup, leaving a
-# freshly partitioned but unformatted drive.
+# FAT32 allows at most 11 characters, ext4 at most 16 bytes. Checking first
+# keeps mkfs.fat from failing half-way through setup and leaving a
+# partitioned but unformatted drive.
 check_labels() {
     (( ${#ESP_LABEL} >= 1 && ${#ESP_LABEL} <= 11 )) \
         || die "ESP_LABEL '$ESP_LABEL' must be 1-11 characters (FAT32 limit)."
@@ -106,8 +171,8 @@ check_commands() {
     # Required utilities — all standard Linux tooling. Anything missing
     # produces a single consolidated error with per-distro install hints.
     local -a required=(
-        sfdisk parted mkfs.fat mkfs.ext4 blkid findmnt tar rsync
-        wipefs blockdev partprobe udevadm
+        sfdisk mkfs.fat mkfs.ext4 blkid findmnt lsblk tar rsync
+        wipefs blockdev udevadm
     )
     local missing=()
     local cmd
@@ -123,9 +188,23 @@ check_commands() {
 
     (( ${#missing[@]} )) || return 0
     die "Missing required commands: ${missing[*]}\n" \
-        "  Debian/Ubuntu: apt install parted dosfstools e2fsprogs grub-pc-bin grub-efi-amd64-bin util-linux rsync tar\n" \
-        "  Fedora:        dnf install parted dosfstools e2fsprogs grub2-pc grub2-efi-x64 grub2-tools util-linux rsync tar\n" \
-        "  Arch:          pacman -S parted dosfstools e2fsprogs grub efibootmgr util-linux rsync tar"
+        "  Debian/Ubuntu: apt install dosfstools e2fsprogs grub-pc-bin grub-efi-amd64-bin util-linux rsync tar\n" \
+        "  Fedora:        dnf install dosfstools e2fsprogs grub2-pc grub2-efi-x64 grub2-tools util-linux rsync tar\n" \
+        "  Arch:          pacman -S dosfstools e2fsprogs grub util-linux rsync tar"
+}
+
+# Ask the kernel to re-read <disk>'s partition table and wait for udev.
+# Step-down: partprobe (parted), partx (util-linux), then blockdev.
+reread_partitions() {
+    local disk="$1"
+    if command -v partprobe >/dev/null 2>&1 && partprobe "$disk" 2>/dev/null; then
+        :
+    elif partx -u "$disk" 2>/dev/null; then
+        :
+    else
+        blockdev --rereadpt "$disk" 2>/dev/null || true
+    fi
+    udevadm settle 2>/dev/null || true
 }
 
 # Resolve the correct GRUB install binary name for this system.
@@ -141,7 +220,7 @@ grub_install_cmd() {
 # Disk helpers
 # ----------------------------------------------------------------------------
 
-# Resolve a device argument to a canonical /dev/XXX block device path.
+# Resolve a device argument to a /dev/XXX block device path.
 # Resolution order (step-down, Unix philosophy):
 #   1. Accept /dev/* paths as-is.
 #   2. Accept /disk/by-{id,uuid,path,partlabel} symlinks via readlink.
@@ -150,7 +229,7 @@ grub_install_cmd() {
 resolve_device() {
     local dev="$1"
     case "$dev" in
-        /dev/*)  : ;;                          # already canonical
+        /dev/*)  : ;;                          # already a /dev path
         */dev/*) : ;;                          # disk/by-id/... symlink
         *)       dev="/dev/$dev" ;;             # bare name
     esac
@@ -244,26 +323,47 @@ is_critical_mount() {
 }
 
 guard_root_disk() {
-    local disk="$1"
-    local mnt dev src holder
-
-    while read -r mnt dev _; do
-        is_critical_mount "$mnt" || continue
-
-        # Walk the holder chain: dev -> PKNAME -> PKNAME -> ... -> whole disk.
-        src="$dev"
-        while [[ -n "$src" ]]; do
-            # Direct match: dev is $disk itself, or a partition of $disk
-            # (e.g. /dev/sda3 is a partition of /dev/sda).
-            case "$src" in
-                "$disk"|"$disk"?*) die "Refusing: '$disk' backs mounted filesystem '$mnt' (likely your OS disk)." ;;
-            esac
-            # Resolve device-mapper / LVM / LUKS / mdadm ancestry via lsblk PKNAME.
-            holder="$(lsblk -ndo PKNAME "$src" 2>/dev/null || true)"
-            [[ "$holder" == "$src" ]] && break   # prevent infinite loop
-            src="$holder"
+    local disk="$1" node m sw
+    local -a swaps=()
+    mapfile -t swaps < <(swapon --noheadings --raw --show=NAME 2>/dev/null || true)
+    # lsblk lists the disk, its partitions and everything stacked on them
+    # (LUKS, LVM, md), with full paths, so a root filesystem on
+    # /dev/mapper/... is traced back to the disk that holds it.
+    while read -r node; do
+        [[ -n "$node" ]] || continue
+        while read -r m; do
+            [[ -n "$m" ]] || continue
+            if is_critical_mount "$m"; then
+                die "Refusing: '$disk' backs mounted filesystem '$m' (likely your OS disk)."
+            fi
+        done < <(findmnt -nro TARGET --source "$node" 2>/dev/null || true)
+        for sw in "${swaps[@]}"; do
+            if [[ -n "$sw" && "$(readlink -f "$sw")" == "$(readlink -f "$node")" ]]; then
+                die "Refusing: '$disk' holds active swap ($node). Run swapoff first."
+            fi
         done
-    done < <(findmnt -nno TARGET,SOURCE)
+    done < <(lsblk -nrpo NAME "$disk" 2>/dev/null || true)
+    return 0
+}
+
+# Before a wipe: unmount every filesystem on the disk (desktop automounts
+# included) and refuse while LUKS/LVM/RAID devices are still open on it.
+release_for_wipe() {
+    local disk="$1" node type m
+    unmount_all "$disk" 2>/dev/null || true
+    while read -r node type; do
+        [[ -n "$node" ]] || continue
+        case "$type" in
+            crypt|lvm|raid*|dm|mpath)
+                die "'$node' ($type) is open on $disk. Close it first (cryptsetup close / vgchange -an / mdadm --stop)." ;;
+        esac
+        while read -r m; do
+            [[ -n "$m" ]] || continue
+            log_dim "    unmounting $m" >&2
+            umount "$m" 2>/dev/null || die "Cannot unmount $m ($node is busy). Close programs using it."
+        done < <(findmnt -nro TARGET --source "$node" 2>/dev/null | tac || true)
+    done < <(lsblk -nrpo NAME,TYPE "$disk" 2>/dev/null || true)
+    return 0
 }
 
 confirm_destructive() {
@@ -291,8 +391,7 @@ wipe_signatures() {
     log_step "Wiping existing signatures on $disk..."
     wipefs -af "$disk" 2>/dev/null || die "wipefs failed on $disk (disk may be read-only or in use)"
     dd if=/dev/zero of="$disk" bs=1M count=1 status=none conv=notrunc 2>/dev/null || true
-    partprobe "$disk" 2>/dev/null || true
-    udevadm settle 2>/dev/null || true
+    reread_partitions "$disk"
 }
 
 # Create the 3-partition GPT layout using sfdisk.
@@ -349,8 +448,7 @@ start=$(( 2048 + esp_sectors + bios_sectors )), ${payload_size_field} type=0FC63
 EOF
 
     # Re-read partition table
-    partprobe "$disk" 2>/dev/null || true
-    udevadm settle 2>/dev/null || true
+    reread_partitions "$disk"
     sleep 1
     log_info "Partition table created."
     sfdisk -l "$disk" 2>/dev/null | sed 's/^/    /'
@@ -368,7 +466,7 @@ get_partition() {
         sleep 0.1
         tries=$((tries + 1))
     done
-    [[ -b "$p" ]] || die "Partition $p not found after 30s. Check dmesg or run 'partprobe $disk' manually."
+    [[ -b "$p" ]] || die "Partition $p not found after 30s. Check dmesg or run 'partx -u $disk' manually."
     printf '%s' "$p"
 }
 
@@ -404,6 +502,9 @@ mount_payload_partition() {
         mnt="$(findmnt -n -o TARGET --source "$p3" | head -n1)"
         log_dim "    $p3 already mounted at $mnt" >&2
     else
+        if mountpoint -q "$mnt"; then
+            die "$mnt holds another drive ($(findmnt -n -o SOURCE --target "$mnt" | head -n1)). Run 'umount' for that drive first."
+        fi
         log_step "Mounting $p3 at $mnt..." >&2
         mount "$p3" "$mnt"
     fi
@@ -413,6 +514,10 @@ mount_payload_partition() {
 mount_esp_partition() {
     local disk="$1" payload_mnt="$2"
     local p1 mnt
+    # The ESP nests inside the payload mount; never derive a host path
+    # (an empty payload_mnt would give /boot/efi).
+    [[ "$payload_mnt" == /* && "$payload_mnt" != / ]] && mountpoint -q "$payload_mnt" \
+        || die "Internal error: payload partition is not mounted ('$payload_mnt')."
     p1="$(get_partition "$disk" 1)"
     mnt="${payload_mnt}/boot/efi"
     mkdir -p "$mnt"
@@ -436,33 +541,42 @@ mount_all() {
 
 unmount_all() {
     local disk="$1"
-    log_step "Unmounting partitions on $disk..."
-    # Primary: recursive unmount of anything under MOUNT_BASE (handles nested ESP).
-    # Step-down: try umount -R; if it fails or MOUNT_BASE is missing, fall through
-    # to per-partition cleanup. `|| true` keeps the line from aborting under
-    # `set -e` when umount -R encounters a busy mount.
-    if [[ -d "$MOUNT_BASE" ]]; then
-        umount -R "$MOUNT_BASE" 2>/dev/null || true
+    log_step "Unmounting partitions on $disk..." >&2
+    local prefix p src
+    prefix="$(part_prefix "$disk")"
+
+    # The shared mountpoint is unmounted recursively (it nests the ESP), but
+    # only when it holds this drive: another drive left mounted there by
+    # 'mount' or 'shell' is not ours to release.
+    src="$(findmnt -n -o SOURCE --mountpoint "$MOUNT_BASE/payload" 2>/dev/null | head -n1 || true)"
+    if [[ -n "$src" && ( "$src" == "${prefix}3" || "$src" == "${prefix}1" ) ]]; then
+        sync -f "$MOUNT_BASE/payload" 2>/dev/null || true
+        # A process that just exited can hold the mount busy for a moment.
+        local try
+        for try in 1 2 3 4 5; do
+            mountpoint -q "$MOUNT_BASE/payload" 2>/dev/null || break
+            umount -R "$MOUNT_BASE/payload" 2>/dev/null && break
+            sleep 1
+        done
     fi
 
-    # Step-down per-partition cleanup: deepest mount first.
-    # Resolves any stragglers that umount -R missed (rare, but seen on
-    # busy loop devices during test_loop_device.sh).
-    #
-    # NOTE: nodes are checked with a plain [[ -b ]] instead of get_partition —
-    # get_partition waits up to 30s per missing node, which turned cleanup on
-    # a blank/partition-less disk into a 60s hang that ignored Ctrl-C.
-    local prefix p
-    prefix="$(part_prefix "$disk")"
+    # Per-partition cleanup, deepest mount first: catches this drive's
+    # partitions mounted anywhere else. Nodes are tested with [[ -b ]]
+    # rather than get_partition, which waits up to 30 s for a missing node
+    # and would stall cleanup of a blank drive.
     for p in "${prefix}1" "${prefix}3"; do
         [[ -b "$p" ]] || continue
-        # findmnt exits 1 when $p is not mounted; under pipefail that used to
-        # abort unmount_all (and the 'umount' command) on an idle drive.
+        # findmnt exits 1 when $p is not mounted; '|| true' keeps pipefail
+        # from aborting unmount_all on an idle drive.
         { findmnt -n -o TARGET --source "$p" 2>/dev/null || true; } \
             | tac \
-            | while read -r m; do umount "$m" 2>/dev/null || true; done
+            | while read -r m; do sync -f "$m" 2>/dev/null || true; umount "$m" 2>/dev/null || true; done
+        if findmnt -n --source "$p" >/dev/null 2>&1; then
+            log_warn "$p is still mounted (busy). Close programs using it, then run: $(basename "$0") umount $disk" >&2
+        fi
     done
-    sync
+    # Only this drive: a plain sync would wait for every filesystem on the host.
+    blockdev --flushbufs "$disk" 2>/dev/null || true
 }
 
 # ----------------------------------------------------------------------------
@@ -478,7 +592,6 @@ create_directory_structure() {
         "$payload_mnt/payloads/rootfs_tarballs"
         "$payload_mnt/payloads/rootfs"
         "$payload_mnt/payloads/images"
-        "$payload_mnt/payloads/overlay"
         "$payload_mnt/boot/grub"
         "$payload_mnt/boot/grub/conf.d"
         "$payload_mnt/boot/grub/templates"
@@ -506,20 +619,22 @@ Examples:
   fedora-workstation-live-x86_64-40.iso
 
 ## payloads/rootfs/         ← Drop pre-extracted rootfs directories here
-Any subdirectory containing /boot/vmlinuz* or /boot/bzImage is auto-discovered.
-Kernel + initrd are loaded directly from the ext4 filesystem (no loopback needed).
+A rootfs needs its own kernel in /boot (vmlinuz-*, vmlinuz or bzImage) and,
+for a modular kernel, the matching /lib/modules/<version>. Run
+`blkstage.sh scan /dev/sdX` after copying one in by hand: scan builds the
+DriveStage initramfs in <dir>/.drivestage/, which mounts this partition and
+switch_roots into the directory. Directory names may use letters, digits,
+'.', '_', '+' and '-'. Extra kernel arguments go in <dir>/.drivestage/cmdline.
 
-## payloads/rootfs_tarballs/  ← Drop .tar(.gz/.xz/.zst) here
-Tarballs CANNOT be booted directly — GRUB has no untar capability at boot time.
-Run `./blkstage.sh scan /dev/sdX` once on your host to extract them into
-payloads/rootfs/<name>/, after which they're auto-discovered.
-Or use `./blkstage.sh deploy /dev/sdX rootfs.tar.gz` which extracts on copy.
+## payloads/rootfs_tarballs/  ← Drop .tar(.gz/.xz/.zst/.bz2) here
+GRUB cannot untar at boot. `blkstage.sh deploy /dev/sdX rootfs.tar.gz`
+extracts on copy and prepares the rootfs; for tarballs copied by hand, run
+`blkstage.sh scan /dev/sdX`.
 
-## payloads/images/         ← Drop .img/.raw files here (experimental)
-GRUB cannot chainload raw disk images. These appear as menu entries with an
-informational message. Convert to ISO or extract the kernel+initrd instead.
-
-## payloads/overlay/        ← (reserved for future overlayfs persistence)
+## payloads/images/         ← Disk images (.img/.raw), stored only
+A disk image holds a whole disk (partition table + bootloader) and cannot be
+booted from the DriveStage menu. Keep images here and write one to a disk
+with dd when needed. The menu lists them.
 
 ## Adding custom menu entries
 Edit /boot/grub/custom.cfg on this partition. It's sourced at boot time
@@ -543,30 +658,181 @@ install_grub() {
     local grub_failed=0
     local grub_bin
     grub_bin="$(grub_install_cmd)"
+    [[ "$GRUB_UEFI" == 1 || "$GRUB_BIOS" == 1 ]] \
+        || die "GRUB_UEFI=0 and GRUB_BIOS=0: at least one boot target is needed."
 
-    log_step "Installing GRUB for UEFI (x86_64-efi)..."
+    if [[ "$GRUB_UEFI" == 1 ]]; then
+        log_step "Installing GRUB for UEFI (x86_64-efi)..."
+        "$grub_bin" \
+            --target=x86_64-efi \
+            --efi-directory="$esp_mnt" \
+            --boot-directory="${payload_mnt}/boot" \
+            --removable \
+            --no-nvram \
+            --recheck 2>&1 | sed 's/^/    /' || grub_failed=1
+        if [[ "$grub_failed" -ne 0 ]]; then
+            die "UEFI GRUB install failed. Aborting setup to prevent an unbootable drive."
+        fi
+    else
+        log_dim "    UEFI target skipped (GRUB_UEFI=0)."
+    fi
+
+    if [[ "$GRUB_BIOS" == 1 ]]; then
+        log_step "Installing GRUB for BIOS (i386-pc)..."
+        "$grub_bin" \
+            --target=i386-pc \
+            --boot-directory="${payload_mnt}/boot" \
+            --recheck \
+            "$disk" 2>&1 | sed 's/^/    /' || grub_failed=1
+        if [[ "$grub_failed" -ne 0 ]]; then
+            die "BIOS GRUB install failed. Aborting setup to prevent an unbootable drive."
+        fi
+    else
+        log_dim "    BIOS target skipped (GRUB_BIOS=0)."
+    fi
+
+    log_info "GRUB installed (UEFI: $GRUB_UEFI, BIOS: $GRUB_BIOS)."
+}
+
+# ----------------------------------------------------------------------------
+# UEFI menu choice: systemd-boot, Limine or rEFInd in front of GRUB
+# ----------------------------------------------------------------------------
+# These loaders cannot loop-mount ISO files, so DriveStage installs them as
+# the drive's UEFI menu with one entry that chainloads the DriveStage GRUB at
+# /$DS_GRUB_EFI. BIOS boot (the MBR and BIOS boot partition) stays GRUB.
+
+install_grub_chain_target() {
+    local payload_mnt="$1" esp_mnt="$2" grub_bin
+    grub_bin="$(grub_install_cmd)"
+    log_step "Installing the DriveStage GRUB at /$DS_GRUB_EFI (chainload target)..."
     "$grub_bin" \
         --target=x86_64-efi \
         --efi-directory="$esp_mnt" \
         --boot-directory="${payload_mnt}/boot" \
-        --removable \
+        --bootloader-id=drivestage \
         --no-nvram \
-        --recheck 2>&1 | sed 's/^/    /' || grub_failed=1
-    if [[ "$grub_failed" -ne 0 ]]; then
-        die "UEFI GRUB install failed. Aborting setup to prevent an unbootable drive."
-    fi
+        --recheck 2>&1 | sed 's/^/    /' \
+        || die "GRUB install for the chainload target failed."
+    [[ -f "$esp_mnt/$DS_GRUB_EFI" ]] || die "grub-install did not create /$DS_GRUB_EFI."
+}
 
-    log_step "Installing GRUB for BIOS (i386-pc)..."
-    "$grub_bin" \
-        --target=i386-pc \
-        --boot-directory="${payload_mnt}/boot" \
-        --recheck \
-        "$disk" 2>&1 | sed 's/^/    /' || grub_failed=1
-    if [[ "$grub_failed" -ne 0 ]]; then
-        die "BIOS GRUB install failed. Aborting setup to prevent an unbootable drive."
-    fi
+# Remove the menu configs this tool writes, so a later choice starts clean.
+remove_menu_configs() {
+    local esp_mnt="$1"
+    rm -f "$esp_mnt/loader/entries/drivestage.conf" "$esp_mnt/loader/loader.conf" \
+          "$esp_mnt/limine.conf" "$esp_mnt/EFI/BOOT/refind.conf"
+}
 
-    log_info "GRUB installed for both UEFI and BIOS targets."
+install_menu_systemd_boot() {
+    local esp_mnt="$1"
+    command -v bootctl >/dev/null 2>&1 || die "bootctl (systemd-boot) not found."
+    local -a opts=(--esp-path="$esp_mnt")
+    # Never touch the HOST's EFI variables (the drive is for other machines).
+    if bootctl --help 2>&1 | grep -q -- '--variables='; then
+        opts+=(--variables=no --random-seed=no --make-entry-directory=no)
+    else
+        opts+=(--no-variables)
+    fi
+    log_step "Installing systemd-boot as the UEFI menu..."
+    bootctl install "${opts[@]}" 2>&1 | sed 's/^/    /' || die "bootctl install failed."
+    mkdir -p "$esp_mnt/loader/entries"
+    cat > "$esp_mnt/loader/loader.conf" <<EOF
+default drivestage.conf
+timeout 5
+console-mode keep
+editor no
+EOF
+    cat > "$esp_mnt/loader/entries/drivestage.conf" <<EOF
+title   DriveStage payload menu (GRUB)
+efi     /$DS_GRUB_EFI
+EOF
+}
+
+install_menu_limine() {
+    local esp_mnt="$1" datadir major
+    command -v limine >/dev/null 2>&1 || die "limine not found."
+    major="$(limine --version 2>/dev/null | grep -oE '[0-9]+' | head -n1)"
+    [[ -n "$major" && "$major" -ge 8 ]] || die "Limine 8 or newer is needed (limine.conf format); found '${major:-?}'."
+    datadir="$(limine --print-datadir 2>/dev/null)" || die "limine --print-datadir failed."
+    [[ -f "$datadir/BOOTX64.EFI" ]] || die "$datadir/BOOTX64.EFI not found."
+    log_step "Installing Limine as the UEFI menu..."
+    mkdir -p "$esp_mnt/EFI/BOOT"
+    install -m 0644 "$datadir/BOOTX64.EFI" "$esp_mnt/EFI/BOOT/BOOTX64.EFI"
+    cat > "$esp_mnt/limine.conf" <<EOF
+timeout: 5
+
+/DriveStage payload menu (GRUB)
+    protocol: efi_chainload
+    path: boot():/$DS_GRUB_EFI
+EOF
+}
+
+install_menu_refind() {
+    local esp_mnt="$1" src="" d
+    for d in /usr/share/refind/refind /usr/share/refind /usr/lib/refind; do
+        [[ -f "$d/refind_x64.efi" ]] && { src="$d"; break; }
+    done
+    [[ -n "$src" ]] || die "rEFInd files (refind_x64.efi) not found; install rEFInd."
+    log_step "Installing rEFInd as the UEFI menu..."
+    mkdir -p "$esp_mnt/EFI/BOOT"
+    install -m 0644 "$src/refind_x64.efi" "$esp_mnt/EFI/BOOT/BOOTX64.EFI"
+    if [[ -d "$src/icons" ]]; then
+        rm -rf "$esp_mnt/EFI/BOOT/icons"
+        cp -r "$src/icons" "$esp_mnt/EFI/BOOT/icons"
+    fi
+    cat > "$esp_mnt/EFI/BOOT/refind.conf" <<EOF
+timeout 5
+scanfor manual
+menuentry "DriveStage payload menu (GRUB)" {
+    loader /$DS_GRUB_EFI
+}
+EOF
+}
+
+# Make <menu> the drive's UEFI menu: grub | systemd-boot | limine | refind.
+set_uefi_menu() {
+    local disk="$1" payload_mnt="$2" esp_mnt="$3" menu="$4"
+    case "$menu" in
+        grub)
+            remove_menu_configs "$esp_mnt"
+            GRUB_BIOS=0 install_grub "$disk" "$payload_mnt" "$esp_mnt"
+            ;;
+        systemd-boot|limine|refind)
+            install_grub_chain_target "$payload_mnt" "$esp_mnt"
+            remove_menu_configs "$esp_mnt"
+            case "$menu" in
+                systemd-boot) install_menu_systemd_boot "$esp_mnt" ;;
+                limine)       install_menu_limine "$esp_mnt" ;;
+                refind)       install_menu_refind "$esp_mnt" ;;
+            esac
+            ;;
+        *) die "Unknown UEFI menu '$menu' (grub, systemd-boot, limine, refind)." ;;
+    esac
+    log_info "UEFI menu: $menu. BIOS boot is unchanged (GRUB)."
+}
+
+# Which loader an EFI binary is, from the strings it carries.
+identify_efi_loader() {
+    local f="$1"
+    [[ -f "$f" ]] || { printf 'none'; return 0; }
+    if grep -aq 'systemd-boot' "$f"; then printf 'systemd-boot'
+    elif grep -aq 'rEFInd' "$f"; then printf 'refind'
+    elif grep -aq 'Limine' "$f"; then printf 'limine'
+    elif grep -aq 'GRUB' "$f"; then printf 'grub'
+    else printf 'unknown'
+    fi
+}
+
+# Print "key=value" lines: uefi=, bios=, chain=, grub_cfg=.
+report_status() {
+    local disk="$1" payload_mnt="$2" esp_mnt="$3" bios="none"
+    if dd if="$disk" bs=440 count=1 status=none 2>/dev/null | grep -aq 'GRUB'; then
+        bios="grub"
+    fi
+    printf 'uefi=%s\n' "$(identify_efi_loader "$esp_mnt/EFI/BOOT/BOOTX64.EFI")"
+    printf 'bios=%s\n' "$bios"
+    printf 'chain=%s\n' "$([[ -f "$esp_mnt/$DS_GRUB_EFI" ]] && echo yes || echo no)"
+    printf 'grub_cfg=%s\n' "$([[ -f "$payload_mnt/boot/grub/grub.cfg" ]] && echo yes || echo no)"
 }
 
 # Generate the top-level grub.cfg with BOOT-TIME AUTO-SCAN logic.
@@ -590,8 +856,8 @@ generate_grub_main_cfg() {
 #
 # Recognized payload locations:
 #   /payloads/isos/*.iso        -> distro-aware loopback boot
-#   /payloads/rootfs/*/         -> direct kernel + initrd boot
-#   /payloads/images/*.img      -> experimental chainload note
+#   /payloads/rootfs/*/         -> rootfs boot via the DriveStage initramfs
+#   /payloads/images/*.img      -> listed as stored (not bootable)
 #
 # Generated by blkstage.sh
 # ============================================================================
@@ -812,41 +1078,36 @@ function ds_iso_entry {
 }
 
 # ============================================================================
-# Helper: emit a menuentry for a pre-extracted rootfs directory.
+# Helper: emit a menuentry for a rootfs directory.
 # Args: $1 = rootfs_dir (full path), $2 = name (basename)
+# The host side (deploy / scan) writes <dir>/.drivestage/boot.cfg, which
+# sets ds_kernel, ds_initrd and ds_args. The initrd is the DriveStage
+# rootfs initramfs: it mounts this partition, bind-mounts the directory and
+# switch_roots into it, so the rootfs runs with its own /lib, /etc and init.
 # ============================================================================
 function ds_rootfs_entry {
-    # EXPERIMENTAL: the kernel mounts the whole payload partition as / and
-    # then runs init from the payload subdirectory, so the rootfs's own
-    # /lib, /etc... are NOT what the system sees. This only works for a
-    # rootfs whose initramfs knows how to switch_root into a subdirectory.
-    # ISO payloads are the supported path.
     set rdir="$1"
     set rname="$2"
-
-    # Detect kernel type and emit the right menuentry
-    if [ -f "$rdir/boot/vmlinuz-linux" ]; then
-        # Arch-style kernel
-        menuentry "$rname  [arch-rootfs, experimental]" "$rdir" {
-            set rootfs_dir="$2"
+    set ds_kernel=""
+    set ds_initrd=""
+    set ds_args=""
+    if [ -f "$rdir/.drivestage/boot.cfg" ]; then
+        source "$rdir/.drivestage/boot.cfg"
+    fi
+    if [ -n "$ds_kernel" -a -f "$ds_kernel" -a -f "$ds_initrd" ]; then
+        menuentry "$rname  [rootfs]" "$ds_kernel" "$ds_initrd" "$rdir" "$ds_args" {
             search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            linux ${rootfs_dir}/boot/vmlinuz-linux root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
-            initrd ${rootfs_dir}/boot/initramfs-linux.img
+            linux "$2" ds_uuid=$ds_payload_uuid ds_dir="$4" $5
+            initrd "$3"
         }
-    elif [ -f "$rdir/boot/vmlinuz" ]; then
-        # Generic vmlinuz
-        menuentry "$rname  [rootfs, experimental]" "$rdir" {
-            set rootfs_dir="$2"
-            search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            linux ${rootfs_dir}/boot/vmlinuz root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
-            initrd ${rootfs_dir}/boot/initrd.img
-        }
-    elif [ -f "$rdir/boot/bzImage" ]; then
-        # Bare-metal Linux bzImage
-        menuentry "$rname  [linux-rootfs, experimental]" "$rdir" {
-            set rootfs_dir="$2"
-            search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            linux ${rootfs_dir}/boot/bzImage root=UUID=$ds_payload_uuid rw init=${rootfs_dir}/sbin/init
+    else
+        menuentry "$rname  [rootfs: not prepared]" "$rdir" {
+            echo "This rootfs has no DriveStage boot files yet ($2/.drivestage)."
+            echo "On a Linux host run:  sudo blkstage.sh scan /dev/sdX"
+            echo "scan builds the initramfs from the kernel in the rootfs /boot."
+            echo
+            echo "Press any key to return to the menu."
+            read
         }
     fi
 }
@@ -892,43 +1153,30 @@ for d in /payloads/rootfs/*; do
     fi
 done
 
-# --- Scan raw disk images (experimental) ---
-for f in /payloads/images/*.img /payloads/images/*.IMG; do
+# --- Raw disk images: stored, not bootable from here ---
+# A whole-disk image carries its own partition table and bootloader, which
+# firmware cannot see inside a file, so GRUB has no way to start it. One
+# entry lists them and says how to write one to a disk.
+set ds_have_images=0
+for f in /payloads/images/*.img /payloads/images/*.IMG /payloads/images/*.raw /payloads/images/*.RAW; do
     if [ -f "$f" ]; then
-        set basename=""
-        regexp --set=1:basename '([^/]*)$' "$f"
-        if [ -z "$basename" ]; then
-            set basename="$f"
-        fi
-        menuentry "$basename  [raw image - experimental]" "$f" {
-            set img_path="$2"
-            search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            echo "Raw disk image booting is experimental."
-            echo "Path: $img_path"
-            echo ""
-            echo "GRUB cannot chainload raw .img files directly."
-            echo "Convert to ISO, or extract its kernel+initrd into payloads/rootfs/."
-            sleep 10
-        }
+        set ds_have_images=1
     fi
 done
-
-for f in /payloads/images/*.raw /payloads/images/*.RAW; do
-    if [ -f "$f" ]; then
-        set basename=""
-        regexp --set=1:basename '([^/]*)$' "$f"
-        if [ -z "$basename" ]; then
-            set basename="$f"
-        fi
-        menuentry "$basename  [raw image - experimental]" "$f" {
-            set img_path="$2"
-            search --no-floppy --fs-uuid --set=root $ds_payload_uuid
-            echo "Raw disk image booting is experimental."
-            echo "Path: $img_path"
-            sleep 10
-        }
-    fi
-done
+if [ "$ds_have_images" = "1" ]; then
+    menuentry "Stored disk images (not bootable from this menu)" {
+        search --no-floppy --fs-uuid --set=root $ds_payload_uuid
+        echo "Disk images in /payloads/images:"
+        ls /payloads/images/
+        echo
+        echo "An image file holds a whole disk (partition table + bootloader)."
+        echo "Write it to a disk from a running Linux system, for example:"
+        echo "  dd if=IMAGE of=/dev/sdX bs=4M conv=fsync status=progress"
+        echo
+        echo "Press any key to return to the menu."
+        read
+    }
+fi
 
 # --- Source custom user entries if present ---
 if [ -f /boot/grub/custom.cfg ]; then
@@ -1003,15 +1251,285 @@ detect_distro_profile() {
 }
 
 # ----------------------------------------------------------------------------
+# Rootfs boot preparation (host side)
+# ----------------------------------------------------------------------------
+# A rootfs directory boots with its own kernel and a small initramfs built
+# here: busybox from the host plus the storage/ext4 modules of the rootfs's
+# kernel. Its /init mounts the payload partition (ds_uuid=), bind-mounts the
+# directory (ds_dir=) and switch_roots into it. Files go to <dir>/.drivestage/:
+#   initrd.img  the initramfs
+#   boot.cfg    GRUB variables ds_kernel, ds_initrd, ds_args
+#   cmdline     optional, user-written extra kernel arguments (kept)
+
+# Modules loaded (when present as modules) before looking for the partition.
+DS_ROOTFS_MODULES=(
+    ext4 crc32c_generic crc32c_intel
+    usb_storage uas sd_mod scsi_mod
+    xhci_pci xhci_hcd ehci_pci ehci_hcd ohci_pci uhci_hcd
+    ahci nvme mmc_block sdhci_pci sdhci_acpi
+    virtio_pci virtio_blk virtio_scsi
+)
+
+# Newest kernel image in <rootfs>/boot.
+rootfs_kernel() {
+    local r="$1" k
+    k="$(find "$r/boot" -maxdepth 1 \( -name 'vmlinuz-*' -o -name 'vmlinuz' -o -name 'bzImage' \) \
+          \( -type f -o -type l \) -printf '%f\n' 2>/dev/null | sort -V | tail -n1)"
+    [[ -n "$k" ]] && printf '%s/boot/%s' "$r" "$k"
+    return 0
+}
+
+# Extract a rootfs tarball into <dir>. A tarball whose content sits in one
+# top-level directory (name/boot, name/etc...) is unpacked one level up so
+# <dir> is the root either way.
+extract_rootfs_tarball() {
+    local tarball="$1" target_dir="$2"
+    rm -rf "${target_dir:?}"
+    mkdir -p "$target_dir"
+    run_child tar -xf "$tarball" -C "$target_dir" --numeric-owner --checkpoint=100 --checkpoint-action=dot
+    echo
+    local -a top=()
+    local e
+    for e in "$target_dir"/* "$target_dir"/.[!.]*; do [[ -e "$e" ]] && top+=("$e"); done
+    if (( ${#top[@]} == 1 )) && [[ -d "${top[0]}" && ! -L "${top[0]}" && ! -d "$target_dir/boot" ]]; then
+        local inner="${top[0]}" tmp="$target_dir/.ds-strip.$$"
+        mv "$inner" "$tmp"
+        for e in "$tmp"/* "$tmp"/.[!.]*; do [[ -e "$e" || -L "$e" ]] && mv "$e" "$target_dir/"; done
+        rmdir "$tmp"
+        log_dim "    unpacked the single top-level directory $(basename "$inner")/"
+    fi
+    touch "$target_dir/.ds_extracted"
+}
+
+# Module directory version matching the kernel image, or "" if none.
+rootfs_kver() {
+    local r="$1" kernel="$2" base v
+    base="$(basename "$kernel")"
+    v="${base#vmlinuz-}"
+    if [[ "$base" == vmlinuz-* && -d "$r/lib/modules/$v" ]]; then
+        printf '%s' "$v"; return 0
+    fi
+    local -a dirs=()
+    for v in "$r"/lib/modules/*/; do [[ -d "$v" ]] && dirs+=("$(basename "$v")"); done
+    (( ${#dirs[@]} == 1 )) && printf '%s' "${dirs[0]}"
+    return 0
+}
+
+# Copy a host binary and the shared libraries it needs into <dest>.
+copy_with_libs() {
+    local bin="$1" dest="$2" lib
+    install -D -m 0755 "$bin" "$dest$bin"
+    while read -r lib; do
+        [[ -f "$lib" ]] && install -D -m 0755 "$(readlink -f "$lib")" "$dest$lib"
+    done < <(ldd "$bin" 2>/dev/null | grep -oE '/[^ ]+' || true)
+}
+
+prepare_rootfs() {
+    local rdir="$1"
+    local name kernel kver ds ir mod path n=0
+    name="$(basename "$rdir")"
+    if [[ ! "$name" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+        log_warn "  ROOT: '$name' skipped: rename it to letters, digits, '.', '_', '+', '-' (it goes on the kernel command line)."
+        return 0
+    fi
+    kernel="$(rootfs_kernel "$rdir")"
+    if [[ -z "$kernel" ]]; then
+        log_warn "  ROOT: '$name' has no kernel in /boot (vmlinuz*, bzImage); it will show as not prepared."
+        return 0
+    fi
+    local bb
+    bb="$(command -v busybox || true)"
+    [[ -n "$bb" ]] || die "busybox is needed on the host to build rootfs initramfs images."
+    command -v cpio >/dev/null 2>&1 || die "cpio is needed on the host to build rootfs initramfs images."
+
+    ds="$rdir/.drivestage"
+    mkdir -p "$ds"
+    ir="$(mktemp -d "${TMPDIR:-/tmp}/ds-initramfs.XXXXXX")"
+    mkdir -p "$ir"/{bin,dev,proc,sys,mnt,newroot,lib/modules}
+    copy_with_libs "$bb" "$ir"
+    [[ "$bb" == /bin/busybox ]] || ln -sf "$bb" "$ir/bin/busybox"
+
+    kver="$(rootfs_kver "$rdir" "$kernel")"
+    : > "$ir/lib/modules/order"
+    if [[ -n "$kver" ]]; then
+        [[ -f "$rdir/lib/modules/$kver/modules.dep" ]] || depmod -b "$rdir" "$kver" 2>/dev/null || true
+        local -A seen=()
+        for mod in "${DS_ROOTFS_MODULES[@]}"; do
+            while read -r path; do
+                [[ -n "$path" && -z "${seen[$path]:-}" ]] || continue
+                seen[$path]=1
+                n=$((n + 1))
+                local out
+                out="$ir/lib/modules/$(printf '%03d' "$n")-$(basename "${path%%.ko*}").ko"
+                case "$path" in
+                    *.ko.zst) zstd -qdc "$path" > "$out" ;;
+                    *.ko.xz)  xz -dc "$path" > "$out" ;;
+                    *.ko.gz)  gzip -dc "$path" > "$out" ;;
+                    *)        cp "$path" "$out" ;;
+                esac
+                basename "$out" >> "$ir/lib/modules/order"
+            done < <(modprobe -d "$rdir" -S "$kver" --show-depends "$mod" 2>/dev/null \
+                       | awk '$1 == "insmod" {print $2}')
+        done
+    fi
+
+    cat > "$ir/init" <<'INITEOF'
+#!/bin/busybox sh
+# DriveStage rootfs initramfs: mount the payload partition, bind-mount the
+# rootfs directory named by ds_dir= and switch_root into it.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+rescue() { echo "DriveStage: $*"; echo "Dropping to a rescue shell."; exec sh; }
+for m in $(cat /lib/modules/order); do insmod "/lib/modules/$m" 2>/dev/null; done
+ds_uuid=""; ds_dir=""; ds_init=""
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        ds_uuid=*) ds_uuid="${arg#ds_uuid=}" ;;
+        ds_dir=*)  ds_dir="${arg#ds_dir=}" ;;
+        ds_init=*) ds_init="${arg#ds_init=}" ;;
+    esac
+done
+[ -n "$ds_uuid" ] && [ -n "$ds_dir" ] || rescue "ds_uuid= or ds_dir= missing on the kernel command line."
+dev=""; tries=0
+while [ -z "$dev" ] && [ $tries -lt 300 ]; do
+    dev="$(findfs "UUID=$ds_uuid" 2>/dev/null)"
+    [ -n "$dev" ] || { sleep 0.1; tries=$((tries + 1)); }
+done
+[ -n "$dev" ] || rescue "payload partition UUID=$ds_uuid not found after 30s."
+mount -t ext4 -o rw "$dev" /mnt || rescue "cannot mount $dev."
+[ -d "/mnt$ds_dir" ] || rescue "$ds_dir not found on $dev."
+mount --bind "/mnt$ds_dir" /newroot || rescue "cannot bind-mount $ds_dir."
+if [ -z "$ds_init" ]; then
+    for i in /sbin/init /lib/systemd/systemd /usr/lib/systemd/systemd /bin/init /init; do
+        if [ -e "/newroot$i" ] || [ -L "/newroot$i" ]; then ds_init="$i"; break; fi
+    done
+fi
+[ -n "$ds_init" ] || rescue "no init found in $ds_dir (tried /sbin/init, systemd, /bin/init, /init)."
+for d in dev proc sys; do
+    if [ -d "/newroot/$d" ]; then mount --move "/$d" "/newroot/$d"; else umount "/$d"; fi
+done
+exec switch_root /newroot "$ds_init"
+INITEOF
+    chmod 0755 "$ir/init"
+
+    ( cd "$ir" && find . -print0 | cpio --null -o -H newc --quiet ) | gzip -9 > "$ds/initrd.img.new"
+    mv -f "$ds/initrd.img.new" "$ds/initrd.img"
+    rm -rf "${ir:?}"
+
+    # Extra arguments are appended to "rw". They land inside a quoted GRUB
+    # string, so characters GRUB would interpret there are refused.
+    local args="rw" extra=""
+    if [[ -f "$ds/cmdline" ]]; then
+        extra="$(tr '\n\t' '  ' < "$ds/cmdline" | tr -s ' ' | sed 's/^ //; s/ $//')"
+        case "$extra" in
+            *[\"\$\\\`]*)
+                log_warn "$name/.drivestage/cmdline contains \", \$, \\ or \`; ignoring it."
+                extra="" ;;
+        esac
+    fi
+    [[ -n "$extra" ]] && args+=" $extra"
+    local rel_dir="/payloads/rootfs/$name"
+    cat > "$ds/boot.cfg" <<EOF
+# Written by blkstage.sh scan/deploy. Put extra kernel arguments in
+# $rel_dir/.drivestage/cmdline (one or more lines); they are kept and
+# appended to "rw".
+set ds_kernel="$rel_dir/boot/$(basename "$kernel")"
+set ds_initrd="$rel_dir/.drivestage/initrd.img"
+set ds_args="$args"
+EOF
+    log_info "  ROOT: $name prepared (kernel $(basename "$kernel"), ${n} modules${kver:+ from $kver})"
+}
+
+# ----------------------------------------------------------------------------
+# GUI helpers: inventory, remove, custom menu read/write
+# ----------------------------------------------------------------------------
+
+# One line per payload: kind<TAB>bytes<TAB>path relative to the partition.
+print_inventory() {
+    local payload_mnt="$1" f size state
+    local had_nullglob=0 had_nocase=0
+    shopt -q nullglob && had_nullglob=1
+    shopt -q nocaseglob && had_nocase=1
+    shopt -s nullglob nocaseglob
+    for f in "$payload_mnt"/payloads/isos/*.iso; do
+        [[ -f "$f" ]] && printf 'iso\t%s\t/payloads/isos/%s\n' "$(stat -c %s "$f")" "$(basename "$f")"
+    done
+    for f in "$payload_mnt"/payloads/rootfs_tarballs/*.{tar,tar.gz,tgz,tar.xz,tar.zst,tar.bz2}; do
+        [[ -f "$f" ]] && printf 'tarball\t%s\t/payloads/rootfs_tarballs/%s\n' "$(stat -c %s "$f")" "$(basename "$f")"
+    done
+    for f in "$payload_mnt"/payloads/images/*.{img,raw}; do
+        [[ -f "$f" ]] && printf 'image\t%s\t/payloads/images/%s\n' "$(stat -c %s "$f")" "$(basename "$f")"
+    done
+    for f in "$payload_mnt"/payloads/rootfs/*/; do
+        [[ -d "$f" ]] || continue
+        size="$(du -sb "$f" 2>/dev/null | cut -f1)"
+        state=rootfs
+        [[ -f "$f/.drivestage/boot.cfg" ]] || state=rootfs-unprepared
+        printf '%s\t%s\t/payloads/rootfs/%s\n' "$state" "${size:-0}" "$(basename "$f")"
+    done
+    (( had_nullglob )) || shopt -u nullglob
+    (( had_nocase )) || shopt -u nocaseglob
+}
+
+# Remove one payload. <rel> must name a direct child of a payload directory.
+remove_payload() {
+    local payload_mnt="$1" rel="$2" dir name target
+    rel="/${rel#/}"
+    dir="$(dirname "$rel")"; name="$(basename "$rel")"
+    case "$dir" in
+        /payloads/isos|/payloads/rootfs|/payloads/rootfs_tarballs|/payloads/images) ;;
+        *) die "Refusing to remove '$rel': not inside a payload directory." ;;
+    esac
+    [[ -n "$name" && "$name" != . && "$name" != .. && "$name" != */* ]] || die "Bad payload name '$name'."
+    target="$payload_mnt$dir/$name"
+    [[ -e "$target" || -L "$target" ]] || die "'$rel' does not exist on the drive."
+    log_step "Removing $rel ..."
+    rm -rf --one-file-system -- "${target:?}"
+    # a tarball's extraction is kept; its marker goes so a re-add re-extracts
+    if [[ "$dir" == /payloads/rootfs_tarballs ]]; then
+        local base="${name%.tar.gz}"; base="${base%.tar.xz}"; base="${base%.tar.zst}"
+        base="${base%.tar.bz2}"; base="${base%.tgz}"; base="${base%.tar}"
+        rm -f "$payload_mnt/payloads/rootfs/$base/.ds_extracted"
+    fi
+    sync -f "$payload_mnt"
+    log_info "Removed $rel."
+}
+
+# Install <file> as boot/grub/custom.cfg after grub-script-check accepts it.
+write_custom_cfg() {
+    local payload_mnt="$1" src="$2" dst checker
+    [[ -f "$src" ]] || die "No such file: $src"
+    dst="$payload_mnt/boot/grub/custom.cfg"
+    [[ -d "$payload_mnt/boot/grub" ]] || die "Not a DriveStage drive (no boot/grub); run setup first."
+    checker="$(command -v grub-script-check || command -v grub2-script-check || true)"
+    if [[ -n "$checker" ]]; then
+        # A file of only comments and blank lines is valid for GRUB to source,
+        # but grub-script-check reports "contains no commands" for it.
+        if grep -qvE '^[[:space:]]*(#.*)?$' "$src"; then
+            "$checker" "$src" || die "custom.cfg has GRUB syntax errors; not saved."
+        fi
+    else
+        log_warn "grub-script-check not found; saving without a syntax check."
+    fi
+    install -m 0644 "$src" "$dst.new"
+    mv -f "$dst.new" "$dst"
+    sync -f "$payload_mnt"
+    log_info "Saved boot/grub/custom.cfg."
+}
+
+# ----------------------------------------------------------------------------
 # Payload scanner / config refresher
 # ----------------------------------------------------------------------------
-# NOTE: With the boot-time auto-scan grub.cfg, this function no longer
-# generates per-file menuentries. GRUB discovers payloads at boot time.
-# This function now:
-#   1. Extracts any unextracted rootfs tarballs (GRUB can't untar at boot)
-#   2. Refreshes the main grub.cfg (mostly to re-bake the partition UUID
-#      in case the drive was re-partitioned)
-# Run this after manually copying tarballs, or as a maintenance refresh.
+# GRUB discovers payloads at boot time, so the menu needs no per-file
+# entries. This function:
+#   1. Extracts rootfs tarballs that are new or newer than their extraction
+#      (GRUB cannot untar at boot).
+#   2. Builds the host-side initramfs and boot.cfg for each rootfs directory.
+#   3. Rewrites grub.cfg so it carries the current partition UUID.
+# Run it after copying payloads onto the drive by hand.
 scan_payloads() {
     local payload_mnt="$1"
     local count=0
@@ -1024,26 +1542,29 @@ scan_payloads() {
                    "$payload_mnt"/payloads/rootfs_tarballs/*.tar.gz \
                    "$payload_mnt"/payloads/rootfs_tarballs/*.tar.xz \
                    "$payload_mnt"/payloads/rootfs_tarballs/*.tar.zst \
-                   "$payload_mnt"/payloads/rootfs_tarballs/*.tgz; do
+                   "$payload_mnt"/payloads/rootfs_tarballs/*.tgz \
+                   "$payload_mnt"/payloads/rootfs_tarballs/*.tar.bz2; do
         [[ -f "$tarball" ]] || continue
         name="$(basename "$tarball")"
         name="${name%.tar}"; name="${name%.tar.gz}"; name="${name%.tar.xz}"
-        name="${name%.tar.zst}"; name="${name%.tgz}"
+        name="${name%.tar.zst}"; name="${name%.tgz}"; name="${name%.tar.bz2}"
         target_dir="$payload_mnt/payloads/rootfs/$name"
 
         local marker="$target_dir/.ds_extracted"
-        if [[ ! -f "$marker" ]]; then
+        if [[ ! -f "$marker" || "$tarball" -nt "$marker" ]]; then
             log_step "Extracting $name -> payloads/rootfs/$name ..."
-            rm -rf "$target_dir"
-            mkdir -p "$target_dir"
-            tar -xf "$tarball" -C "$target_dir" --numeric-owner --checkpoint=100 --checkpoint-action=dot
-            touch "$marker"
-            echo
+            extract_rootfs_tarball "$tarball" "$target_dir"
             log_info "  ROOT: $name (newly extracted)"
         else
             log_dim "  ROOT: $name (already extracted)"
         fi
         count=$((count + 1))
+    done
+
+    # --- Prepare every rootfs directory for booting -------------------------
+    local rd
+    for rd in "$payload_mnt"/payloads/rootfs/*/; do
+        [[ -d "$rd" ]] && prepare_rootfs "${rd%/}"
     done
 
     # --- Refresh the main grub.cfg (re-bakes UUID) ---------------------------
@@ -1059,9 +1580,8 @@ scan_payloads() {
         local n=0
         case "$kind" in
             file)
-                # read -ra splits on spaces WITHOUT glob expansion; an unquoted
-                # ($flags) expanded '*.iso' against the CWD and, with nullglob,
-                # left the pattern list empty so nothing was ever counted.
+                # read -ra splits the pattern list without glob expansion, so
+                # '*.iso' is expanded only below, inside $base.
                 local -a globs
                 read -ra globs <<<"$flags"
                 local g f
@@ -1084,7 +1604,7 @@ scan_payloads() {
     log_info "Scan complete. GRUB will auto-discover at boot:"
     log_info "  ISOs    : ${count_of[ISOs]}  (in payloads/isos/)"
     log_info "  RootFS  : ${count_of[Extracted RootFS]}  (in payloads/rootfs/)"
-    log_info "  Images  : ${count_of[Raw Images]}  (in payloads/images/ — experimental)"
+    log_info "  Images  : ${count_of[Raw Images]}  (in payloads/images/ — stored, not bootable)"
     log_info "  Tarballs: $count  (in payloads/rootfs_tarballs/ — extracted on host)"
     log_dim "  No further action needed. Just boot the USB."
 }
@@ -1135,12 +1655,29 @@ deploy_payload() {
         if (( src_bytes > free_bytes )); then
             die "Insufficient free space on payload partition: need $((src_bytes / 1024 / 1024)) MB, have $((free_bytes / 1024 / 1024)) MB"
         fi
+        # A tarball is copied and then extracted: its unpacked size (often
+        # 2-4x a compressed tarball) must fit as well.
+        case "$bn" in
+            *.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.zst|*.tar.bz2)
+                local factor=3
+                [[ "$bn" == *.tar ]] && factor=1
+                if (( src_bytes * (1 + factor) > free_bytes )); then
+                    log_warn "Free space ($((free_bytes / 1024 / 1024)) MB) may not hold this tarball and its extraction (about $((src_bytes * (1 + factor) / 1024 / 1024)) MB)."
+                fi
+                ;;
+        esac
     fi
 
     log_step "Copying $bn -> ${dest_path#"$payload_mnt"}..."
-    # rsync gives progress and resume capability
-    rsync -ah --progress "$src" "$dest_path"
-    sync
+    # rsync gives progress and resume capability. --info=progress2 prints one
+    # overall percentage line (CR-separated), which the GUI reads.
+    if [[ "$DS_PROGRESS" == 1 ]]; then
+        run_child rsync -a --info=progress2 "$src" "$dest_path"
+    else
+        run_child rsync -ah --progress "$src" "$dest_path"
+    fi
+    log_step "Flushing writes to the drive..."
+    run_child sync -f "$dest_path"
 
     # For tarballs, extract immediately so GRUB can auto-discover the
     # resulting directory at boot time. ISOs and images need no post-copy
@@ -1152,14 +1689,15 @@ deploy_payload() {
             name="${name%.tar.zst}"; name="${name%.tgz}"; name="${name%.tar.bz2}"
             local target_dir="$payload_mnt/payloads/rootfs/$name"
             local marker="$target_dir/.ds_extracted"
-            if [[ ! -f "$marker" ]]; then
+            if [[ ! -f "$marker" || "$dest_path" -nt "$marker" ]]; then
                 log_step "Extracting tarball -> payloads/rootfs/$name ..."
-                rm -rf "$target_dir"
-                mkdir -p "$target_dir"
-                tar -xf "$dest_path" -C "$target_dir" --numeric-owner --checkpoint=100 --checkpoint-action=dot
-                touch "$marker"
-                echo
+                extract_rootfs_tarball "$dest_path" "$target_dir"
             fi
+            prepare_rootfs "$target_dir"
+            ;;
+        *.img|*.raw)
+            log_warn "'$bn' is stored in payloads/images/. Disk images cannot be booted"
+            log_warn "from the DriveStage menu; write one to a disk with dd to use it."
             ;;
     esac
 
@@ -1199,9 +1737,8 @@ list_payloads() {
         # Step-down discovery: build the candidate list, skip if empty.
         case "$kind" in
             file)
-                # read -ra splits on spaces WITHOUT glob expansion; an unquoted
-                # ($flags) expanded '*.iso' against the CWD and, with nullglob,
-                # left the pattern list empty so nothing was ever counted.
+                # read -ra splits the pattern list without glob expansion, so
+                # '*.iso' is expanded only below, inside $base.
                 local -a globs
                 read -ra globs <<<"$flags"
                 local g f
@@ -1248,7 +1785,7 @@ clean_drive() {
     if [[ "${ASSUME_YES:-0}" != "1" ]]; then
         confirm_destructive "$disk" "wipe"
     fi
-    unmount_all "$disk" 2>/dev/null || true
+    release_for_wipe "$disk"
     wipe_signatures "$disk"
     log_info "Drive $disk is now blank. Run 'setup' to provision it."
 }
@@ -1297,19 +1834,20 @@ ${C_BOLD}COMMANDS:${C_NC}
     setup  <device> [payload-file]
         Partition, format, install GRUB (UEFI+BIOS), create directory
         structure, write the auto-scan grub.cfg. If a payload file is
-        given, deploy it after setup. After this, just drop files into
-        payloads/ and boot — no further commands needed.
+        given, deploy it after setup. ISOs copied into payloads/isos/
+        afterwards need no further command.
 
     deploy <device> <payload-file>
-        Copy a .iso / .tar(.gz/.xz/.zst) / .img to the appropriate
-        payloads/ subdirectory. Tarballs are extracted on copy.
-        ISOs/images need no post-copy step — GRUB auto-discovers at boot.
+        Copy a .iso, .tar(.gz/.xz/.zst/.bz2) or .img/.raw into the matching
+        payloads/ subdirectory. Tarballs are extracted and the rootfs is
+        prepared for boot (initramfs in <dir>/.drivestage/). Disk images are
+        stored and listed, not booted.
 
     scan   <device>
-        Maintenance refresh: extract any unextracted tarballs and
-        regenerate the auto-scan grub.cfg (re-bakes the partition UUID).
-        NOT required after dropping ISOs — only run this if you added
-        tarballs manually or repartitioned the drive.
+        Extract tarballs that are new or newer than their extraction,
+        prepare every rootfs directory for boot, and rewrite grub.cfg with
+        the current partition UUID. Not needed after copying ISOs; run it
+        after copying tarballs or rootfs directories by hand.
 
     list   <device>
         Show currently registered payloads and their sizes.
@@ -1326,6 +1864,26 @@ ${C_BOLD}COMMANDS:${C_NC}
     umount <device>
         Unmount everything this tool mounted for <device>.
 
+    bootloader <device> <grub|systemd-boot|limine|refind>
+        Choose the drive's UEFI menu. systemd-boot, Limine and rEFInd cannot
+        open ISO files, so they get one entry that chainloads the DriveStage
+        GRUB (/EFI/drivestage/grubx64.efi), which boots the payloads. 'grub'
+        puts GRUB back as the UEFI loader. BIOS boot is always GRUB.
+
+    status <device>
+        Print the installed loaders as key=value lines (uefi=, bios=,
+        chain=, grub_cfg=).
+
+    inventory <device>
+        List payloads as kind<TAB>bytes<TAB>path lines (for the GUI).
+
+    remove <device> <path>
+        Delete one payload, e.g. /payloads/isos/old.iso.
+
+    read-custom <device> / write-custom <device> <file>
+        Print, or replace, boot/grub/custom.cfg. write-custom runs
+        grub-script-check first and refuses a file with errors.
+
     clean  <device>
         DANGER: wipe the partition table and all signatures on <device>.
 
@@ -1336,6 +1894,12 @@ ${C_BOLD}ENVIRONMENT (override as needed):${C_NC}
                       use all remaining disk space
     PAYLOAD_LABEL     ext4 filesystem label                (default: DRIVESTAGE)
     ESP_LABEL         FAT32 ESP label, max 11 chars        (default: DSTAGE-EFI)
+    GRUB_UEFI         Install GRUB for UEFI (1/0)          (default: 1)
+    GRUB_BIOS         Install GRUB for BIOS (1/0)          (default: 1)
+    UEFI_MENU         setup: grub, systemd-boot, limine,   (default: grub)
+                      or refind (see 'bootloader')
+    DS_PROGRESS       Print "@@progress N T label" lines   (default: 0)
+    NO_COLOR          Set to disable coloured output
     MOUNT_BASE        Mount prefix                         (default: /mnt/drivestage)
     CONF_FILE         Optional config file to source       (default: /etc/drivestage.conf)
     ASSUME_YES        Set to 1 to skip confirmation prompts
@@ -1350,36 +1914,41 @@ ${C_BOLD}EXAMPLES:${C_NC}
     # Provision + deploy an initial ISO in one go
     sudo $0 setup /dev/sdb ./ubuntu-24.04.iso
 
-    # Add more ISOs later — TWO ways:
-    #   (a) Just drag-and-drop .iso files into /mnt/drivestage/payload/payloads/isos/
-    #       (or wherever the drive is mounted). No script needed. Boot and go.
-    #   (b) Or use deploy for progress bar + tarball auto-extraction:
+    # Add more ISOs later, either way:
+    #   (a) mount the drive and copy .iso files into payloads/isos/;
+    #   (b) or use deploy (progress, free-space check, tarball extraction):
     sudo $0 deploy /dev/sdb ./archlinux-2026.08.01-x86_64.iso
 
     # List what's on the drive
     sudo $0 list /dev/sdb
 
-    # Maintenance: extract tarballs + refresh grub.cfg UUID (rarely needed)
+    # After copying tarballs or rootfs directories by hand
     sudo $0 scan /dev/sdb
 
 ${C_BOLD}WORKFLOW (drop-and-boot, inspired by Easy2Boot):${C_NC}
     1. sudo $0 setup /dev/sdb              # one-time provisioning
     2. Copy .iso files into payloads/isos/ # drag-and-drop, no script
     3. Eject the USB and boot from it       # GRUB auto-discovers payloads
-    4. Pick an entry from the menu          # done!
+    4. Pick an entry from the menu
 
 ${C_BOLD}NOTES:${C_NC}
-    - The script refuses to operate on the disk hosting / or /boot.
+    - The script refuses any disk that holds a system mount (/, /boot, /usr,
+      /home, ...) or active swap on any partition or stacked device, and
+      refuses to wipe a disk with open LUKS, LVM, RAID or multipath holders.
     - Destructive operations require interactive confirmation (or ASSUME_YES=1).
-    - BOOT-TIME AUTO-SCAN: GRUB scans payloads/{isos,rootfs,images}/ at boot
-      and generates menu entries on the fly. No host-side menu generation.
+    - BOOT-TIME AUTO-SCAN: GRUB scans payloads/isos/ and payloads/rootfs/ at
+      boot and builds the menu from what it finds. Disk images in
+      payloads/images/ are listed in one information entry.
     - Distros recognized at boot via filename pattern matching:
       Ubuntu, Debian, Arch, Manjaro, Fedora, CentOS Stream, Rocky, Alma,
       openSUSE, Kali, Parrot, Tails, Knoppix, SystemRescue, Alpine, Void,
       Gentoo, Slax, TinyCore, Clonezilla, GParted, Mint, elementary, Pop!_OS.
       Unrecognized ISOs fall back to GRUB's loopback.cfg chainload.
-    - Tarballs (.tar/.tar.gz/.tar.xz/.tar.zst) require one-time host-side
-      extraction (GRUB can't untar at boot). Use 'deploy' or 'scan'.
+    - Tarballs (.tar, .tar.gz, .tar.xz, .tar.zst, .tar.bz2) are extracted on
+      the host (GRUB cannot untar at boot) by 'deploy' or 'scan'.
+    - A rootfs boots its own kernel from <dir>/boot with a DriveStage
+      initramfs that switch_roots into the directory. Extra kernel
+      arguments: one or more lines in <dir>/.drivestage/cmdline.
 
 EOF
 }
@@ -1393,17 +1962,19 @@ main() {
 
     case "$cmd" in
         -h|--help|help) usage; exit 0 ;;
-        -V|--version) echo "drivestage 0.5.1"; exit 0 ;;
+        -V|--version) echo "drivestage $DS_VERSION"; exit 0 ;;
     esac
 
     check_root "$cmd"
     check_commands
     check_labels
 
-    # Prevent concurrent invocations from racing on mount/unmount/partition operations
+    # One run at a time: every drive is mounted under the same MOUNT_BASE.
+    # The kernel drops the lock when the holder (and any child still
+    # copying) exits, so a stale lock file is harmless.
     exec 9>/var/lock/drivestage.lock
     if ! flock -n 9; then
-        die "Another drivestage instance is running. Wait for it to finish or remove /var/lock/drivestage.lock"
+        die "Another drivestage run (CLI or GUI) is working on a drive. Wait for it to finish."
     fi
 
     # 'setup' may take an optional payload file as $3
@@ -1436,33 +2007,48 @@ main() {
         exit "$rc"
     }
     trap cleanup_on_exit EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'stop_child; exit 130' INT
+    trap 'stop_child; exit 143' TERM
 
     case "$cmd" in
         setup)
             if [[ "${ASSUME_YES:-0}" != "1" ]]; then
                 confirm_destructive "$disk" "partition and format"
             fi
-            # Unmount any stale mounts from a previous run before wiping.
-            unmount_all "$disk" 2>/dev/null || true
+            case "$UEFI_MENU" in
+                grub|systemd-boot|limine|refind) ;;
+                *) die "UEFI_MENU must be grub, systemd-boot, limine or refind." ;;
+            esac
+            # Unmount stale and desktop-automounted filesystems before wiping.
+            release_for_wipe "$disk"
+            progress 1 7 "Wiping signatures"
             wipe_signatures "$disk"
+            progress 2 7 "Partitioning"
             create_partitions "$disk"
+            progress 3 7 "Formatting"
             format_partitions "$disk"
             local mounts payload_mnt esp_mnt
+            progress 4 7 "Mounting and creating directories"
             mounts="$(mount_all "$disk")"
             payload_mnt="$(printf '%s' "$mounts" | sed -n '1p')"
             esp_mnt="$(printf '%s' "$mounts" | sed -n '2p')"
             create_directory_structure "$payload_mnt"
+            progress 5 7 "Installing GRUB"
             install_grub "$disk" "$payload_mnt" "$esp_mnt"
+            if [[ "$UEFI_MENU" != grub ]]; then
+                [[ "$GRUB_UEFI" == 1 ]] || die "UEFI_MENU=$UEFI_MENU needs the UEFI target (GRUB_UEFI=1)."
+                set_uefi_menu "$disk" "$payload_mnt" "$esp_mnt" "$UEFI_MENU"
+            fi
+            progress 6 7 "Writing the boot menu"
             scan_payloads "$payload_mnt"
             list_payloads "$payload_mnt"
             if [[ -n "$payload_arg" ]]; then
                 log_step "Deploying initial payload: $payload_arg"
                 deploy_payload "$disk" "$payload_arg"
             fi
-            log_info "Setup complete. Eject $disk safely before booting from it."
-            log_dim "Tip: to add more payloads later, copy files to ${payload_mnt}/payloads/ and run: $0 scan $disk"
+            progress 7 7 "Done"
+            log_info "Setup complete. The drive is unmounted and can be removed."
+            log_dim "Add payloads with: $(basename "$0") deploy $disk <file.iso|rootfs.tar.*|disk.img>"
             ;;
         deploy)
             [[ -n "$payload_arg" ]] || die "deploy requires a payload file argument."
@@ -1492,6 +2078,38 @@ main() {
         umount|unmount)
             unmount_all "$disk"
             log_info "All DriveStage mounts on $disk released."
+            ;;
+        bootloader)
+            local menu="${payload_arg}" mounts payload_mnt esp_mnt
+            [[ -n "$menu" ]] || die "bootloader needs a menu: grub, systemd-boot, limine or refind."
+            mounts="$(mount_all "$disk")"
+            payload_mnt="$(printf '%s' "$mounts" | sed -n '1p')"
+            esp_mnt="$(printf '%s' "$mounts" | sed -n '2p')"
+            [[ -f "$payload_mnt/boot/grub/grub.cfg" ]] \
+                || die "$disk is not a DriveStage drive (no boot/grub/grub.cfg); run setup first."
+            set_uefi_menu "$disk" "$payload_mnt" "$esp_mnt" "$menu"
+            ;;
+        inventory|remove|read-custom|write-custom)
+            local mounts payload_mnt
+            mounts="$(mount_all "$disk")"
+            payload_mnt="$(printf '%s' "$mounts" | sed -n '1p')"
+            case "$cmd" in
+                inventory)    print_inventory "$payload_mnt" ;;
+                remove)       [[ -n "$payload_arg" ]] || die "remove needs a payload path."
+                              remove_payload "$payload_mnt" "$payload_arg" ;;
+                read-custom)  if [[ -f "$payload_mnt/boot/grub/custom.cfg" ]]; then
+                                  cat "$payload_mnt/boot/grub/custom.cfg"
+                              fi ;;
+                write-custom) [[ -n "$payload_arg" ]] || die "write-custom needs a file."
+                              write_custom_cfg "$payload_mnt" "$payload_arg" ;;
+            esac
+            ;;
+        status)
+            local mounts payload_mnt esp_mnt
+            mounts="$(mount_all "$disk")"
+            payload_mnt="$(printf '%s' "$mounts" | sed -n '1p')"
+            esp_mnt="$(printf '%s' "$mounts" | sed -n '2p')"
+            report_status "$disk" "$payload_mnt" "$esp_mnt"
             ;;
         clean)
             clean_drive "$disk"

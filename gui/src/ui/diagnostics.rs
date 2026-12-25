@@ -1,14 +1,16 @@
 //! Drive diagnostics page.
 //!
 //! Shows:
-//!   - SMART attributes (smartctl -a)
-//!   - Partition table dump (sfdisk -d)
-//!   - Filesystem UUID/label browser (lsblk + blkid)
-//!   - Sector size, transport, rotational flag
+//!   - properties from lsblk: model, serial, transport, sector sizes, and
+//!     every partition and stacked device with its filesystem, label and UUID
+//!   - the partition table (`sfdisk -d`)
+//!   - SMART data (`smartctl -a`), including the partial output smartctl
+//!     prints when it reports warning bits
 
 use iced::widget::{self, button, column, container, row, scrollable, text};
 use iced::{Alignment, Command, Element, Font, Length, Padding};
 
+use super::{disk_path, Ctx};
 use crate::core::{BlockDevice, SudoSession};
 use crate::theme::Palette;
 
@@ -17,6 +19,7 @@ pub struct DiagnosticsPage {
     pub sfdisk_output: String,
     pub loading_smart: bool,
     pub loading_sfdisk: bool,
+    pub loaded_disk: Option<String>,
     pub active_view: DiagView,
 }
 
@@ -29,10 +32,16 @@ pub enum DiagView {
 
 #[derive(Debug, Clone)]
 pub enum DiagnosticsMessage {
-    RefreshRequested(String),
+    RefreshRequested,
     SetView(DiagView),
-    SmartLoaded(std::result::Result<String, String>),
-    SfdiskLoaded(std::result::Result<String, String>),
+    SmartLoaded(String, String),
+    SfdiskLoaded(String, String),
+}
+
+impl DiagnosticsMessage {
+    pub fn needs_root(&self) -> bool {
+        matches!(self, DiagnosticsMessage::RefreshRequested)
+    }
 }
 
 impl Default for DiagnosticsPage {
@@ -42,95 +51,134 @@ impl Default for DiagnosticsPage {
             sfdisk_output: String::new(),
             loading_smart: false,
             loading_sfdisk: false,
+            loaded_disk: None,
             active_view: DiagView::Properties,
         }
     }
 }
 
-impl DiagnosticsPage {
-    pub fn update(
-        &mut self,
-        msg: DiagnosticsMessage,
-        _disk: Option<&BlockDevice>,
-        sudo: &SudoSession,
-    ) -> (
-        Option<Command<DiagnosticsMessage>>,
-        Option<super::Effect<DiagnosticsMessage>>,
-    ) {
-        match msg {
-            DiagnosticsMessage::RefreshRequested(dev) => {
-                // Load on demand: SMART for the SMART tab, sfdisk for the Partitions tab.
-                // The Properties tab needs no async load.
-                self.loading_smart = true;
-                self.loading_sfdisk = true;
-                let sudo_clone = sudo.clone();
-                let dev_clone = dev.clone();
-                let effect: super::Effect<DiagnosticsMessage> = Box::pin(async move {
-                    let smart = crate::core::disk::read_smart(&sudo_clone, &dev_clone).await;
-                    let sfdisk =
-                        crate::core::disk::dump_partition_table(&sudo_clone, &dev_clone).await;
-                    // Encode both results in the SmartLoaded message:
-                    // Ok(smart_output) if both succeeded, Err(combined_error) otherwise.
-                    match (smart, sfdisk) {
-                        (Ok(s), Ok(sf)) => {
-                            // Store sfdisk in the smart output separated by a marker
-                            DiagnosticsMessage::SmartLoaded(Ok(format!(
-                                "{}\n===SFDISK===\n{}",
-                                s, sf
-                            )))
-                        }
-                        (Ok(s), Err(e)) => DiagnosticsMessage::SmartLoaded(Ok(format!(
-                            "{}\n===SFDISK===\nError: {}",
-                            s, e
-                        ))),
-                        (Err(e), Ok(sf)) => DiagnosticsMessage::SmartLoaded(Ok(format!(
-                            "Error: {}\n===SFDISK===\n{}",
-                            e, sf
-                        ))),
-                        (Err(e1), Err(e2)) => DiagnosticsMessage::SmartLoaded(Err(format!(
-                            "SMART: {}; SFDISK: {}",
-                            e1, e2
-                        ))),
-                    }
-                });
-                return (None, Some(effect));
+/// smartctl's exit status is a bit mask (smartctl(8) "RETURN VALUES").
+pub fn smart_status_note(code: i32) -> Option<String> {
+    if code == 0 {
+        return None;
+    }
+    const BITS: [&str; 8] = [
+        "command line did not parse",
+        "device open failed, or it does not support SMART (common for USB sticks)",
+        "a SMART command failed or the data has a checksum error",
+        "SMART status: DISK FAILING",
+        "prefail attributes at or below threshold",
+        "attributes were at or below threshold in the past",
+        "the error log has entries",
+        "the self-test log has errors",
+    ];
+    let notes: Vec<&str> = (0..8)
+        .filter(|b| code & (1 << b) != 0)
+        .map(|b| BITS[b])
+        .collect();
+    Some(format!("smartctl status {}: {}", code, notes.join("; ")))
+}
+
+async fn read_smart(sudo: SudoSession, dev: String) -> String {
+    let argv = vec!["smartctl".to_string(), "-a".into(), dev];
+    if which::which("smartctl").is_err() {
+        return "smartctl is not installed (package smartmontools).".into();
+    }
+    match sudo.capture(&argv).await {
+        Ok(out) => {
+            let mut s = String::new();
+            if let Some(note) = smart_status_note(out.code) {
+                s.push_str(&note);
+                s.push_str("\n\n");
             }
-            DiagnosticsMessage::SetView(v) => {
-                self.active_view = v;
+            s.push_str(out.stdout.trim_end());
+            if !out.stderr.trim().is_empty() {
+                s.push('\n');
+                s.push_str(out.stderr.trim_end());
             }
-            DiagnosticsMessage::SmartLoaded(res) => {
-                self.loading_smart = false;
-                self.loading_sfdisk = false;
-                let combined = res.unwrap_or_else(|e| e);
-                // Split the combined output on the SFDISK marker
-                if let Some((smart_part, sfdisk_part)) = combined.split_once("\n===SFDISK===\n") {
-                    self.smart_output = smart_part.to_string();
-                    self.sfdisk_output = sfdisk_part.to_string();
-                } else {
-                    self.smart_output = combined;
-                }
-            }
-            DiagnosticsMessage::SfdiskLoaded(res) => {
-                self.loading_sfdisk = false;
-                self.sfdisk_output = res.unwrap_or_else(|e| e);
-            }
+            s
         }
-        (None, None)
+        Err(e) => format!("Error: {}", e),
+    }
+}
+
+async fn read_partition_table(sudo: SudoSession, dev: String) -> String {
+    let argv = vec!["sfdisk".to_string(), "-d".into(), dev];
+    match sudo.capture(&argv).await {
+        Ok(out) if out.code == 0 => out.stdout,
+        Ok(out)
+            if out
+                .stderr
+                .contains("does not contain a recognized partition table") =>
+        {
+            "The disk has no partition table (blank, or a whole-disk filesystem).".into()
+        }
+        Ok(out) => format!("sfdisk failed (status {}): {}", out.code, out.stderr.trim()),
+        Err(e) => format!("Error: {}", e),
+    }
+}
+
+impl DiagnosticsPage {
+    pub fn disk_changed(&mut self) {
+        self.smart_output.clear();
+        self.sfdisk_output.clear();
+        self.loaded_disk = None;
     }
 
-    pub fn view(&self, disk: Option<&BlockDevice>) -> Element<'_, DiagnosticsMessage> {
+    pub fn update(&mut self, msg: DiagnosticsMessage, ctx: &Ctx) -> Command<DiagnosticsMessage> {
+        match msg {
+            DiagnosticsMessage::RefreshRequested => {
+                let Some(dev) = disk_path(ctx.disk) else {
+                    return Command::none();
+                };
+                self.loading_smart = true;
+                self.loading_sfdisk = true;
+                let (s1, s2, d1, d2) = (ctx.sudo.clone(), ctx.sudo.clone(), dev.clone(), dev);
+                return Command::batch([
+                    Command::perform(
+                        async move { (d1.clone(), read_smart(s1, d1).await) },
+                        |(d, out)| DiagnosticsMessage::SmartLoaded(d, out),
+                    ),
+                    Command::perform(
+                        async move { (d2.clone(), read_partition_table(s2, d2).await) },
+                        |(d, out)| DiagnosticsMessage::SfdiskLoaded(d, out),
+                    ),
+                ]);
+            }
+            DiagnosticsMessage::SetView(v) => self.active_view = v,
+            DiagnosticsMessage::SmartLoaded(dev, out) => {
+                self.loading_smart = false;
+                if disk_path(ctx.disk).as_deref() == Some(dev.as_str()) {
+                    self.smart_output = out;
+                    self.loaded_disk = Some(dev);
+                }
+            }
+            DiagnosticsMessage::SfdiskLoaded(dev, out) => {
+                self.loading_sfdisk = false;
+                if disk_path(ctx.disk).as_deref() == Some(dev.as_str()) {
+                    self.sfdisk_output = out;
+                    self.loaded_disk = Some(dev);
+                }
+            }
+        }
+        Command::none()
+    }
+
+    pub fn view(&self, ctx: &Ctx) -> Element<'_, DiagnosticsMessage> {
+        let disk = ctx.disk;
         let title = text("DRIVE DIAGNOSTICS")
             .size(16.0)
             .font(Font::MONOSPACE)
             .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT));
 
-        // Refresh re-reads SMART + partition table for the selected disk.
-        let refresh_btn = button(text("Refresh").size(12.0).font(Font::MONOSPACE))
-            .on_press_maybe(disk.map(|d| {
-                DiagnosticsMessage::RefreshRequested(d.path.to_string_lossy().into_owned())
-            }))
-            .padding(Padding::new(8.0))
-            .style(super::widgets::secondary());
+        let refresh_btn = button(
+            text("Read SMART + partition table")
+                .size(12.0)
+                .font(Font::MONOSPACE),
+        )
+        .on_press_maybe(disk.map(|_| DiagnosticsMessage::RefreshRequested))
+        .padding(Padding::new(8.0))
+        .style(super::widgets::secondary());
 
         let tabs = row![
             self.view_tab_button("Properties", DiagView::Properties),
@@ -148,7 +196,7 @@ impl DiagnosticsPage {
             DiagView::Smart => self.view_text_block(&self.smart_output, self.loading_smart),
         };
 
-        column![title, tabs, content,].spacing(12.0).into()
+        column![title, tabs, content].spacing(12.0).into()
     }
 
     fn view_tab_button(&self, label: &str, view: DiagView) -> Element<'_, DiagnosticsMessage> {
@@ -226,7 +274,7 @@ impl DiagnosticsPage {
                 format!("{} bytes", d.phy_sec.unwrap_or(512)),
             ),
             row_kv("State", d.state.clone().unwrap_or_else(|| "—".into())),
-            row_kv("Children", format!("{}", d.children.len())),
+            row_kv("Read-only", d.ro.unwrap_or(false).to_string()),
         ];
 
         let mut col_items: Vec<Element<DiagnosticsMessage>> = Vec::new();
@@ -234,33 +282,50 @@ impl DiagnosticsPage {
             col_items.push(r);
         }
 
-        // Per-partition info
-        if !d.children.is_empty() {
+        let parts = d.descendants();
+        if !parts.is_empty() {
             col_items.push(
-                text("PARTITIONS")
+                text("PARTITIONS AND STACKED DEVICES")
                     .size(11.0)
                     .font(Font::MONOSPACE)
                     .style(iced::theme::Text::Color(Palette::FG_DIM))
                     .into(),
             );
-            for c in &d.children {
+            for c in parts {
+                let cell = |s: String, w: f32, color: iced::Color| {
+                    text(s)
+                        .size(11.0)
+                        .font(Font::MONOSPACE)
+                        .style(iced::theme::Text::Color(color))
+                        .width(Length::Fixed(w))
+                };
                 col_items.push(
                     row![
-                        text(c.path.display().to_string())
-                            .size(11.0)
-                            .font(Font::MONOSPACE)
-                            .style(iced::theme::Text::Color(Palette::ACCENT_BRIGHT)),
-                        text(c.fstype.clone().unwrap_or_else(|| "—".into()))
-                            .size(11.0)
-                            .style(iced::theme::Text::Color(Palette::FG_MUTED)),
-                        text(c.label.clone().unwrap_or_else(|| "—".into()))
-                            .size(11.0)
-                            .style(iced::theme::Text::Color(Palette::FG_MUTED)),
-                        text(c.size_human())
-                            .size(11.0)
-                            .style(iced::theme::Text::Color(Palette::FG_MUTED)),
+                        cell(c.path.display().to_string(), 170.0, Palette::ACCENT_BRIGHT),
+                        cell(
+                            c.dev_type.clone().unwrap_or_default(),
+                            50.0,
+                            Palette::FG_DIM
+                        ),
+                        cell(
+                            c.fstype.clone().unwrap_or_else(|| "—".into()),
+                            70.0,
+                            Palette::FG_MUTED
+                        ),
+                        cell(
+                            c.label.clone().unwrap_or_else(|| "—".into()),
+                            120.0,
+                            Palette::FG_MUTED
+                        ),
+                        cell(c.size_human(), 90.0, Palette::FG_MUTED),
+                        cell(
+                            c.uuid.clone().unwrap_or_else(|| "—".into()),
+                            300.0,
+                            Palette::FG_MUTED
+                        ),
+                        cell(c.mountpoints.join(", "), 200.0, Palette::WARN),
                     ]
-                    .spacing(12.0)
+                    .spacing(8.0)
                     .into(),
                 );
             }
@@ -292,7 +357,8 @@ impl DiagnosticsPage {
             .into();
         }
         let text_el = if content.is_empty() {
-            text("(no data — click Refresh)").style(iced::theme::Text::Color(Palette::FG_DIM))
+            text("(not read yet: press Read SMART + partition table)")
+                .style(iced::theme::Text::Color(Palette::FG_DIM))
         } else {
             text(content.to_string())
                 .size(11.0)
@@ -313,5 +379,19 @@ impl DiagnosticsPage {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_status_bits_are_explained() {
+        assert_eq!(smart_status_note(0), None);
+        let n = smart_status_note(2).unwrap();
+        assert!(n.contains("does not support SMART"));
+        let n = smart_status_note(8 | 64).unwrap();
+        assert!(n.contains("DISK FAILING") && n.contains("error log"));
     }
 }

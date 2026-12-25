@@ -2,195 +2,154 @@
 
 **Author:** Jeremy Anderson <info@dcos.net> — [dcos.net](https://dcos.net)
 
-This guide provisions a bootable DriveStage stick in under five minutes.
+This guide makes a bootable DriveStage stick and puts a first ISO on it.
 
-**Prerequisites:**
-- A Linux machine (any modern distribution)
-- A USB drive (8 GB or larger)
-- Root access via `sudo`
+**You need:**
+- a Linux machine with `sudo`
+- a USB drive (8 GB or larger) whose contents you can lose
 
 ---
 
-## Step 1 — Install system dependencies
-
-The engine requires standard Linux utilities. Install by distribution:
+## Step 1 — Install the tools
 
 ### Debian / Ubuntu
 
 ```bash
-sudo apt update
-sudo apt install -y \
-    parted dosfstools e2fsprogs \
-    grub-pc-bin grub-efi-amd64-bin \
-    util-linux rsync tar \
-    smartmontools
+sudo apt install -y dosfstools e2fsprogs grub-pc-bin grub-efi-amd64-bin \
+    util-linux rsync tar busybox-static cpio smartmontools
 ```
 
 ### Fedora
 
 ```bash
-sudo dnf install -y \
-    parted dosfstools e2fsprogs \
-    grub2-pc grub2-efi-x64 grub2-tools grub2-common \
-    util-linux rsync tar \
-    smartmontools
+sudo dnf install -y dosfstools e2fsprogs grub2-pc grub2-efi-x64-modules \
+    grub2-tools util-linux rsync tar busybox cpio smartmontools
 ```
 
 ### Arch Linux
 
 ```bash
-sudo pacman -S --needed \
-    parted dosfstools e2fsprogs \
-    grub efibootmgr \
-    util-linux rsync tar \
-    smartmontools
+sudo pacman -S --needed dosfstools e2fsprogs grub util-linux rsync tar \
+    busybox cpio smartmontools
 ```
+
+busybox and cpio are only needed for root filesystem payloads,
+smartmontools only for the GUI's SMART view.
 
 ---
 
-## Step 2 — Obtain the engine
-
-### From the tarball
+## Step 2 — Get DriveStage
 
 ```bash
-tar xzf drivestage-0.5.1.tar.gz
-cd drivestage
-chmod +x scripts/blkstage.sh
+tar xzf drivestage-0.6.0.tar.gz
+cd drivestage-0.6.0
 ```
 
-### From git
+or
 
 ```bash
 git clone https://git.dcos.net/dcosnet/DriveStage.git
-cd drivestage
-chmod +x scripts/blkstage.sh
+cd DriveStage
 ```
 
 ---
 
-## Step 3 — Identify the USB drive
-
-Plug in the USB drive and identify the device node:
+## Step 3 — Find the USB drive
 
 ```bash
-lsblk
+lsblk -o NAME,SIZE,TRAN,RM,MODEL,MOUNTPOINTS
 ```
 
-Locate the device matching your USB drive's capacity. The device is
-typically `/dev/sdb` or `/dev/sdc`. **Verify the device name carefully**
-— the next step erases all data on the target.
-
-For interactive selection, run the engine without a device argument and
-it lists removable candidates:
-
-```bash
-sudo ./scripts/blkstage.sh setup
-```
+Pick the line whose size, `usb` transport and model match your stick,
+for example `sdb`. **Check it twice: the next step erases it.** The
+engine refuses disks that hold your system's mounts or swap, but it
+cannot tell one USB stick from another.
 
 ---
 
 ## Step 4 — Provision the drive
 
-**This erases all data on the target drive.** Verify the device name.
-
 ```bash
 sudo ./scripts/blkstage.sh setup /dev/sdX
 ```
 
-Replace `/dev/sdX` with your device (for example, `/dev/sdb`).
+The engine:
 
-The engine executes the following sequence:
+1. asks you to type the device name (`sdb`) to confirm;
+2. unmounts the drive and wipes its signatures;
+3. creates a GPT with an ESP (FAT32, 512 MiB), a BIOS boot partition
+   (1 MiB) and the payload partition (ext4, the rest);
+4. installs GRUB for UEFI (`x86_64-efi`) and BIOS (`i386-pc`) without
+   touching your machine's firmware boot entries;
+5. writes the auto-scan `grub.cfg` and the payload folders;
+6. flushes and unmounts the drive.
 
-1. Requests typed confirmation (you type the device basename, e.g. `sdb`)
-2. Wipes existing filesystem signatures
-3. Creates a GPT partition table with three partitions:
-   - **ESP** (FAT32, 512 MB) — UEFI GRUB binaries
-   - **BIOS Boot** (1 MB, unformatted) — GRUB i386-pc embedding
-   - **Payloads** (ext4, remainder) — ISOs and rootfs data
-4. Formats each partition
-5. Installs GRUB2 for both UEFI (`x86_64-efi`) and BIOS (`i386-pc`)
-6. Writes the auto-scan `grub.cfg`
-7. Creates the payload directory structure
-
-At completion the drive is bootable and empty.
+Sizes, labels and the UEFI menu can be changed with environment
+variables; see `./scripts/blkstage.sh --help`.
 
 ---
 
 ## Step 5 — Add payloads
 
-The payload partition mounts at `/mnt/drivestage/payload/`. Two methods:
-
-### Method A — `deploy` subcommand
+### With `deploy`
 
 ```bash
-# ISO — copy and done
 sudo ./scripts/blkstage.sh deploy /dev/sdX ~/Downloads/ubuntu-24.04-desktop-amd64.iso
-
-# Additional ISOs
 sudo ./scripts/blkstage.sh deploy /dev/sdX ~/Downloads/archlinux-2026.08.01-x86_64.iso
-
-# Rootfs tarball — copy and extract in one step
-sudo ./scripts/blkstage.sh deploy /dev/sdX ~/Downloads/rootfs-arch-x86_64.tar.gz
+sudo ./scripts/blkstage.sh deploy /dev/sdX ~/Downloads/my-rootfs.tar.zst
 ```
 
-### Method B — Direct copy
+`deploy` checks free space, shows progress, extracts tarballs and
+prepares root filesystems for boot. Ctrl-C stops it cleanly: the
+partial file is removed and the drive unmounted.
+
+### By hand
 
 ```bash
-# Payload partition is mounted at /mnt/drivestage/payload/
-cp ~/Downloads/*.iso /mnt/drivestage/payload/payloads/isos/
-cp ~/Downloads/rootfs-*.tar.gz /mnt/drivestage/payload/payloads/rootfs_tarballs/
-
-# Extract tarballs (ISOs require no extraction)
-sudo ./scripts/blkstage.sh scan /dev/sdX
+sudo ./scripts/blkstage.sh mount /dev/sdX
+sudo cp ~/Downloads/*.iso /mnt/drivestage/payload/payloads/isos/
+sudo ./scripts/blkstage.sh scan /dev/sdX     # only for tarballs and rootfs directories
+sudo ./scripts/blkstage.sh umount /dev/sdX
 ```
 
-### Payload directory layout
+### Folders on the payload partition
 
 ```
-/mnt/drivestage/payload/payloads/
-├── isos/               ← .iso files (Ubuntu, Arch, Fedora, ...)
-├── rootfs_tarballs/    ← .tar.gz files (extracted on first scan)
-├── rootfs/             ← pre-extracted rootfs directories
-├── images/             ← .img / .raw files (experimental)
-└── overlay/            ← reserved for overlayfs persistence
+payloads/
+├── isos/              .iso files, found by GRUB at boot
+├── rootfs/            root filesystem directories (own kernel in boot/)
+├── rootfs_tarballs/   .tar, .tar.gz, .tar.xz, .tar.zst, .tar.bz2 (extracted into rootfs/)
+└── images/            .img / .raw disk images: stored and listed, not booted
 ```
 
 ---
 
-## Step 6 — List registered payloads
+## Step 6 — Check what is on it
 
 ```bash
 sudo ./scripts/blkstage.sh list /dev/sdX
 ```
 
-Sample output:
-
 ```
 [*] Registered payloads on this drive:
 
   ISOs:
-    ubuntu-24.04-desktop-amd64.iso                   4.7 GB
-    archlinux-2026.08.01-x86_64.iso                  1.1 GB
+    ubuntu-24.04-desktop-amd64.iso      5.7G
+    archlinux-2026.08.01-x86_64.iso     1.2G
 
   RootFS Tarballs:
-    rootfs-arch-x86_64.tar.gz                        850 MB
+    my-rootfs.tar.zst                   310M
 
   Extracted RootFS:
-    rootfs-arch-x86_64                               1.2 GB
+    my-rootfs                           1.1G
 ```
 
 ---
 
 ## Step 7 — Boot
 
-```bash
-sudo umount /mnt/drivestage/payload/boot/efi 2>/dev/null
-sudo umount /mnt/drivestage/payload 2>/dev/null
-sudo eject /dev/sdX
-```
-
-Boot from the USB on any machine. GRUB presents the auto-discovered
-payload menu:
+Every command has already unmounted the drive, so you can unplug it.
+Boot a machine from it (BIOS or UEFI). The menu looks like this:
 
 ```
   ====================================================
@@ -198,95 +157,71 @@ payload menu:
     Partition UUID: a1b2c3d4-5678-90ef-1234-567890abcdef
   ====================================================
 
-  ubuntu-24.04-desktop-amd64.iso  [casper]
   archlinux-2026.08.01-x86_64.iso  [arch]
-  rootfs-arch-x86_64  [arch-rootfs]
-
-  Drop to GRUB command line
+  ubuntu-24.04-desktop-amd64.iso  [casper]
+  my-rootfs  [rootfs]
+  UEFI firmware settings
   Reboot system
   Halt system
 ```
 
-Select an entry to boot.
+Press `c` at the menu for the GRUB command line.
 
 ---
 
-## Adding payloads after initial setup
-
-No re-provisioning required:
+## Optional — the GUI
 
 ```bash
-sudo mount /dev/sdX3 /mnt/drivestage/payload
-cp ~/Downloads/fedora-workstation.iso /mnt/drivestage/payload/payloads/isos/
-sudo umount /mnt/drivestage/payload
-```
-
-**ISOs require no `scan` command.** GRUB discovers them at boot. The
-`scan` command applies only to tarballs, which require host-side
-extraction (GRUB has no untar capability at boot time).
-
----
-
-## Optional — Build the GUI
-
-```bash
-cd gui/
-
-# Install Rust via rustup if absent
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
-
-cargo build --release
+cargo build --release          # Rust 1.88 or newer
 ./target/release/drivestage-gui
 ```
 
-The GUI provides a setup wizard, payload manager, bootloader switcher,
-menu editor, and diagnostics.
+Setup, Payloads (drag and drop), Bootloader, Menu Editor and
+Diagnostics pages. It asks for your sudo password when it needs it. See
+[`gui/README.md`](gui/README.md).
 
 ---
 
 ## Troubleshooting
 
-### "Refusing: '/dev/sdX' contains mounted filesystem (likely your OS disk)"
+### "Refusing: '/dev/sdX' backs mounted filesystem ..."
 
-The selected device hosts a mounted OS partition. Re-run `lsblk` and
-select the actual USB drive.
+That disk carries one of your system's mounts. Run `lsblk` again and
+pick the USB drive.
 
-### GRUB menu does not display a recently added ISO
+### "Refusing ... holds active swap" or "... is open"
 
-Verify the file resides in `payloads/isos/`. The auto-scan reads
-specific subdirectories. Run `sudo ./scripts/blkstage.sh list /dev/sdX`
-to confirm.
+The disk has active swap, or a LUKS/LVM/RAID device built on it. Close
+it (`swapoff`, `cryptsetup close`, `vgchange -an`) or pick another
+drive.
 
-### An ISO fails to boot
+### An ISO is missing from the menu
 
-The auto-scan recognizes 30+ distro patterns. Unrecognized ISOs
-chainload via GRUB's `loopback.cfg`. If chainload fails, add a manual
-`menuentry` to `/boot/grub/custom.cfg` on the payload partition. Refer
-to `BLOG.md` for the architecture.
+It must be directly in `payloads/isos/` and end in `.iso`, `.ISO` or `.Iso`.
+`list` shows what the drive holds.
 
-### Drive does not boot on BIOS hardware
+### An ISO does not boot
 
-Confirm `setup` was run — it installs GRUB's `i386-pc` BIOS boot code.
-To reinstall:
+DriveStage recognises 30+ distro families by filename; others boot
+through the ISO's own `loopback.cfg`. If neither works, add an entry to
+`boot/grub/custom.cfg` (the GUI's Menu Editor checks it with
+`grub-script-check` before saving). Alpine ISOs cannot boot from a file
+on another filesystem; their entry says so.
 
-```bash
-sudo ./scripts/blkstage.sh setup /dev/sdX
-```
+### A rootfs shows "[rootfs: not prepared]"
 
-This re-partitions and formats. Back up payloads first.
+It has no kernel in `<dir>/boot`, or was copied by hand: run `scan`.
+Directory names may only use letters, digits, `.`, `_`, `+` and `-`.
 
-### Drive does not boot on a Mac
+### Mac
 
-Macs use 64-bit EFI. The `--removable` flag in `grub-install
---target=x86_64-efi` writes `/EFI/BOOT/BOOTX64.EFI`, which Macs boot.
-Hold Option at startup and select "EFI Boot."
+GRUB is installed as `/EFI/BOOT/BOOTX64.EFI`. Hold Option at startup
+and choose "EFI Boot".
 
 ---
 
 ## Next steps
 
-- [`BLOG.md`](BLOG.md) — design rationale and architecture deep-dive
-- [`README.md`](README.md) — full feature list and repository layout
-- `./scripts/blkstage.sh --help` — complete CLI reference
-- [`gui/README.md`](gui/README.md) — GUI build and usage
+- [`README.md`](README.md) — features, safety, layout
+- [`BLOG.md`](BLOG.md) — design notes
+- `./scripts/blkstage.sh --help` — every command and variable

@@ -1,17 +1,11 @@
 //! drivestage-gui — modern Linux GUI for building DriveStage drives.
 //!
 //! Inspired by Easy2Boot and RMPrepUSB; built from scratch for the ext4/UEFI era.
-//! Rust + Iced, dark tech utility aesthetic. Wraps the bundled blkstage.sh
-//! bash script for partitioning, formatting, and GRUB install; native Rust
-//! handles disk discovery and UI state.
+//! Rust + Iced. Every change to a drive runs through the blkstage.sh engine
+//! as root; the GUI handles device discovery, input checks, progress and
+//! cancellation.
 //!
 //! Author: Jeremy Anderson <info@dcos.net>
-
-// Dead code is permitted in modules that expose a public API surface for
-// future use (error variants, helper functions, struct fields reserved
-// for upcoming features). Individual items that are genuinely unused
-// should be removed; these are intentional API reservations.
-#![allow(dead_code)]
 
 mod app;
 mod core;
@@ -39,6 +33,9 @@ fn main() -> iced::Result {
             resizable: true,
             decorations: true,
             transparent: false,
+            // CloseRequested is handled by the app: a running job is
+            // stopped (and the drive unmounted) before the window closes.
+            exit_on_close_request: false,
             ..Default::default()
         },
         default_text_size: iced::Pixels(13.0),

@@ -1,4 +1,4 @@
-//! UI pages — one module per tab.
+//! UI pages, one module per tab.
 
 pub mod bootloader;
 pub mod diagnostics;
@@ -13,7 +13,17 @@ pub use menu_editor::{MenuEditorMessage, MenuEditorPage};
 pub use payload::{PayloadMessage, PayloadPage};
 pub use setup::{SetupMessage, SetupPage};
 
-/// Type alias for an async effect that returns a page-specific Message.
-/// This allows pages to dispatch loaded data (payloads, file contents,
-/// SMART output, etc.) back into the update loop.
-pub type Effect<M> = std::pin::Pin<Box<dyn std::future::Future<Output = M> + Send>>;
+use crate::core::{BlockDevice, SudoSession};
+
+/// What every page gets from the app.
+pub struct Ctx<'a> {
+    pub disk: Option<&'a BlockDevice>,
+    pub sudo: &'a SudoSession,
+    /// Some page is running an engine job (only one runs at a time).
+    pub busy: bool,
+}
+
+/// The selected disk's device path, e.g. "/dev/sdb".
+pub fn disk_path(disk: Option<&BlockDevice>) -> Option<String> {
+    disk.map(|d| d.path.to_string_lossy().into_owned())
+}

@@ -1,17 +1,15 @@
-//! Dark tech utility theme — btop/htop-inspired palette.
+//! Dark theme: palette constants used by the views, and the iced Theme
+//! built from them.
 //!
-//! Design principles applied (from ui-ux-pro-max-skill):
-//! - OLED dark mode: deep black backgrounds (#0e0f14) for eye comfort
-//! - Color contrast: all text meets WCAG 4.5:1 minimum against backgrounds
-//! - Financial Dashboard palette influence: dark bg + green positive indicators
-//! - Semantic color tokens: OK/WARN/DANGER/INFO for consistent state signaling
-//! - Monospace accents for paths, UUIDs, sizes (sysadmin-tool aesthetic)
+//! - deep dark backgrounds, with text that meets WCAG AA 4.5:1 contrast
+//!   (checked by the tests below)
+//! - semantic colors OK / WARN / DANGER / INFO for states
+//! - monospace for paths, UUIDs and sizes
 
-use iced::application::Appearance;
 use iced::theme::Theme;
 use iced::Color;
 
-/// Color palette inspired by btop + Tokyo Night + Financial Dashboard.
+/// Color palette.
 ///
 /// Contrast ratios verified against BG_DEEP (#0e0f14):
 ///   FG_BRIGHT: 15.8:1 (AAA)
@@ -20,7 +18,7 @@ use iced::Color;
 pub struct Palette;
 
 impl Palette {
-    // Backgrounds — OLED-optimized deep blacks
+    // Backgrounds
     pub const BG_DEEP: Color = Color::from_rgb(0.055, 0.063, 0.078); // #0e0f14
     pub const BG_SURFACE: Color = Color::from_rgb(0.086, 0.098, 0.118); // #161920
     pub const BG_ELEVATED: Color = Color::from_rgb(0.118, 0.133, 0.157); // #1e2228
@@ -29,19 +27,17 @@ impl Palette {
     // Borders / dividers
     pub const BORDER: Color = Color::from_rgb(0.227, 0.235, 0.259); // #3a3c42
     pub const BORDER_DIM: Color = Color::from_rgb(0.157, 0.165, 0.188); // #282a30
-    pub const BORDER_FOCUS: Color = Color::from_rgb(0.30, 0.74, 0.85); // matches ACCENT
 
     // Foreground text — WCAG AA/AAA verified
     pub const FG_BRIGHT: Color = Color::from_rgb(0.945, 0.953, 0.965); // #f1f2f6 (15.8:1)
     pub const FG_MUTED: Color = Color::from_rgb(0.706, 0.733, 0.784); // #b4bbc8 (7.2:1)
     pub const FG_DIM: Color = Color::from_rgb(0.545, 0.580, 0.643); // #8b94a4 (4.8:1)
 
-    // Accent (primary action — cyan, inspired by Financial Dashboard's #22C55E shifted to tech)
+    // Accent (primary action)
     pub const ACCENT: Color = Color::from_rgb(0.30, 0.74, 0.85); // #4dbcd9
-    pub const ACCENT_DARK: Color = Color::from_rgb(0.22, 0.56, 0.66);
     pub const ACCENT_BRIGHT: Color = Color::from_rgb(0.45, 0.88, 0.97);
 
-    // Semantic — Financial Dashboard influence
+    // Semantic state colors
     pub const OK: Color = Color::from_rgb(0.31, 0.86, 0.45); // #4fdc73 (brighter for contrast)
     pub const WARN: Color = Color::from_rgb(0.96, 0.76, 0.31); // #f5c24f
     pub const DANGER: Color = Color::from_rgb(0.95, 0.42, 0.46); // #f26b75 (brighter for contrast)
@@ -54,34 +50,24 @@ impl Palette {
     pub const REFIND: Color = Color::from_rgb(0.35, 0.80, 0.60);
 }
 
-/// Build the Iced theme with our palette applied.
+/// The iced theme built from [`Palette`], so stock widgets (inputs, pick
+/// lists, scrollbars, checkboxes) match the custom-styled ones.
 pub fn build_theme() -> Theme {
-    Theme::Dark
-}
-
-/// Application appearance used by iced::application::StyleSheet.
-pub fn appearance(_theme: &Theme) -> Appearance {
-    Appearance {
-        background_color: Palette::BG_DEEP,
-        text_color: Palette::FG_BRIGHT,
-    }
-}
-
-/// Convenience: convert a Color to a hex string for debugging.
-pub fn to_hex(c: Color) -> String {
-    let r = (c.r * 255.0) as u8;
-    let g = (c.g * 255.0) as u8;
-    let b = (c.b * 255.0) as u8;
-    let a = (c.a * 255.0) as u8;
-    if a == 255 {
-        format!("#{:02x}{:02x}{:02x}", r, g, b)
-    } else {
-        format!("#{:02x}{:02x}{:02x}{:02x}", r, g, b, a)
-    }
+    Theme::custom(
+        "DriveStage".into(),
+        iced::theme::Palette {
+            background: Palette::BG_DEEP,
+            text: Palette::FG_BRIGHT,
+            primary: Palette::ACCENT,
+            success: Palette::OK,
+            danger: Palette::DANGER,
+        },
+    )
 }
 
 /// Calculate the relative luminance of a color (WCAG 2.1).
-pub fn relative_luminance(c: Color) -> f64 {
+#[cfg(test)]
+fn relative_luminance(c: Color) -> f64 {
     let to_linear = |v: f32| -> f64 {
         let v = v as f64;
         if v <= 0.03928 {
@@ -95,7 +81,8 @@ pub fn relative_luminance(c: Color) -> f64 {
 
 /// Calculate the contrast ratio between two colors (WCAG 2.1).
 /// Returns a ratio like 4.5 or 7.2.
-pub fn contrast_ratio(fg: Color, bg: Color) -> f64 {
+#[cfg(test)]
+fn contrast_ratio(fg: Color, bg: Color) -> f64 {
     let l1 = relative_luminance(fg);
     let l2 = relative_luminance(bg);
     let (lighter, darker) = if l1 > l2 { (l1, l2) } else { (l2, l1) };

@@ -6,7 +6,7 @@
 # Author: Jeremy Anderson <info@dcos.net> — https://dcos.net
 # License: MIT
 
-VERSION := 0.4.0
+VERSION := 0.6.0
 PROJECT := drivestage
 TARBALL := $(PROJECT)-$(VERSION).tar.gz
 SHA256  := $(TARBALL).sha256
@@ -22,13 +22,15 @@ ENGINE_ASSET   := $(GUI_DIR)/assets/blkstage.sh
 # phony target and the directory of the same name.
 DIST_DIR       := dist-staging
 
-# Install destinations (override with make PREFIX=/opt/drivestage install)
-PREFIX          ?= /usr/local
+# Install destinations (packagers: make DESTDIR=... install)
+PREFIX          ?= /usr
 BINDIR          ?= $(PREFIX)/bin
 LIBDIR          ?= $(PREFIX)/lib/$(PROJECT)
 
 # Tooling
 CARGO    ?= cargo
+# The workspace root holds the cargo target directory.
+CARGO_TARGET_DIR ?= target
 SHELLCHECK ?= shellcheck
 
 # Default to the first target (informational).
@@ -79,7 +81,7 @@ release: dist ## Alias for `dist` (cut a release artifact).
 $(DIST_DIR)/:
 	mkdir -p $(DIST_DIR)
 
-$(DIST_DIR)/$(TARBALL): $(ENGINE_SRC) $(GUI_DIR)/Cargo.toml $(GUI_DIR)/Cargo.lock | $(DIST_DIR)/
+$(DIST_DIR)/$(TARBALL): $(ENGINE_SRC) $(GUI_DIR)/Cargo.toml Cargo.lock | $(DIST_DIR)/
 	@# Stage a clean export of the source tree (excluding build artefacts).
 	git archive --format=tar.gz --prefix=$(PROJECT)-$(VERSION)/ HEAD -o $(DIST_DIR)/$(TARBALL)
 	@echo "Created $(DIST_DIR)/$(TARBALL)"
@@ -93,7 +95,7 @@ $(DIST_DIR)/$(SHA256): $(DIST_DIR)/$(TARBALL) | $(DIST_DIR)/
 install: gui sync-assets ## Install the engine script + GUI binary to PREFIX.
 	install -d $(DESTDIR)$(BINDIR)
 	install -d $(DESTDIR)$(LIBDIR)
-	install -m 0755 $(GUI_DIR)/target/release/drivestage-gui $(DESTDIR)$(BINDIR)/drivestage-gui
+	install -m 0755 $(CARGO_TARGET_DIR)/release/drivestage-gui $(DESTDIR)$(BINDIR)/drivestage-gui
 	install -m 0755 $(ENGINE_SRC) $(DESTDIR)$(BINDIR)/drivestage
 	install -m 0644 $(ENGINE_SRC) $(DESTDIR)$(LIBDIR)/blkstage.sh
 	@echo "Installed drivestage + drivestage-gui to $(DESTDIR)$(PREFIX)"

@@ -110,7 +110,7 @@ jobs:
       fail-fast: false
       matrix:
         rust:
-          - "1.75"
+          - "1.88"
           - stable
     steps:
       - uses: actions/checkout@v4

@@ -6,9 +6,9 @@
 version: 2
 
 updates:
-  # Rust dependencies (gui/Cargo.toml + workspace)
+  # Rust dependencies (workspace root: Cargo.toml + Cargo.lock)
   - package-ecosystem: "cargo"
-    directory: "/gui"
+    directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"

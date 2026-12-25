@@ -1,208 +1,211 @@
 # DriveStage
 
-> A Linux-native toolkit for building multi-payload USB drives. Clean ext4 + GRUB2 architecture, boot-time auto-discovery, and an optional Rust GUI. Inspired by Easy2Boot and RMPrepUSB; built from scratch for the modern Linux era.
+> Build multi-payload USB drives on Linux: one ext4 partition of ISOs and
+> root filesystems, GRUB that finds them at boot, a bash engine and an
+> optional Rust GUI. Inspired by Easy2Boot and RMPrepUSB; written from
+> scratch.
 
 **Author:** Jeremy Anderson <info@dcos.net> — [dcos.net](https://dcos.net)
 
 ## Project naming
 
-DriveStage is the public project name. BlkStage is the internal backend
-that ships as `scripts/blkstage.sh` and installs on PATH as the `drivestage`
-CLI command. The GUI binary is `drivestage-gui`. The previous codename was
-retired to remove a trademark conflict; the rename is deliberate and
-complete across source, docs, paths, partition labels, and GRUB cfg
-identifiers.
+DriveStage is the project. BlkStage is its engine, `scripts/blkstage.sh`,
+installed on PATH as `drivestage`. The GUI binary is `drivestage-gui`.
 
 ```
  ┌──────────────────────────────────────────────────────────────────────┐
- │  blkstage.sh          →  the engine (BlkStage, single bash script)    │
- │  drivestage-gui         →  optional Rust + Iced companion app          │
+ │  blkstage.sh       →  the engine (BlkStage, one bash script)          │
+ │  drivestage-gui    →  optional Rust + Iced app that drives the engine │
  └──────────────────────────────────────────────────────────────────────┘
 ```
 
-## What this is
+## What it does
 
-A two-part toolkit for building multi-payload USB drives on Linux. Drop a
-dozen distro ISOs onto a single stick and boot any of them on demand.
-Designed as a clean-slate Linux-native implementation — inspired by the
-drop-and-boot workflow of Easy2Boot and RMPrepUSB, with no shared code or
-heritage. The previous Bash + NTFS + FAT32 + grub4dos pipeline is not
-carried forward; every layer is replaced with a Linux-native equivalent.
+Put a dozen live ISOs and a few root filesystems on one stick and boot
+any of them from a menu. Adding an ISO is a file copy: GRUB scans the
+drive at boot, so there is no menu to regenerate.
 
-### The architecture
-
-The drive layout is minimal, standard-compliant, and deterministic:
+### Drive layout
 
 ```
-[ Drive: /dev/sdX or /dev/nvmeXn1 ]
-├─ Partition 1: ESP            (FAT32, 512MB)  →  /boot/efi   (UEFI GRUB binaries)
-├─ Partition 2: BIOS Boot      (unformatted, 1MB)              (GRUB GPT embedding)
-└─ Partition 3: Payloads       (ext4, remainder) →  /payloads  (ISOs, rootfs tars, images)
+[ Drive: /dev/sdX, /dev/nvmeXn1, /dev/mmcblkX ]
+├─ Partition 1: ESP        (FAT32, 512 MiB)      UEFI loaders
+├─ Partition 2: BIOS boot  (unformatted, 1 MiB)  GRUB i386-pc core image
+└─ Partition 3: Payloads   (ext4, the rest)      /payloads/{isos,rootfs,rootfs_tarballs,images}
 ```
 
-**Ext4 for payloads by decision.** GRUB2 ships built-in ext2/ext3/ext4
-drivers. UEFI loads GRUB from the FAT32 ESP; GRUB loads its drivers and
-reads menu entries and kernels directly from the ext4 partition. This
-removes the FAT32 4 GB file size limit, eliminates the need for NTFS
-drivers, and avoids contiguous-file defragmentation passes entirely.
-Files on ext4 are files — no allocation tricks, no partition-table
-patching.
+GRUB reads ext4 natively, so payloads live on ext4: no 4 GiB file limit,
+no NTFS driver, no contiguous-file requirements.
 
-### Boot-time auto-discovery
+### Payload types
 
-The defining feature. Drop files into `payloads/` and boot — no
-host-side menu generation, no `scan` command for ISOs, no config file
-editing. GRUB's `grub.cfg` contains `for` loops that scan
-`payloads/{isos,rootfs,images}/` at boot time and emit menu entries
-with distro-specific kernel arguments selected by filename pattern
-matching.
+| Type | Folder | How it boots |
+|---|---|---|
+| Live ISO | `payloads/isos/` | Found by GRUB at boot. The filename selects distro-specific loopback arguments (30+ families); unknown ISOs use the ISO's own `loopback.cfg`. |
+| Root filesystem directory | `payloads/rootfs/<name>/` | Boots its own kernel from `<name>/boot` with a DriveStage initramfs that mounts the payload partition and switch_roots into the directory. Prepared on the host by `deploy` or `scan`. |
+| Root filesystem tarball | `payloads/rootfs_tarballs/` | Extracted on the host into `payloads/rootfs/` (GRUB cannot untar), then prepared like a directory. `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`. |
+| Disk image | `payloads/images/` | Stored, not booted. A disk image carries its own partition table and bootloader, which a menu entry cannot start. The menu lists them; write one to a disk with `dd`. |
 
-Supported distros (30+): Ubuntu, Debian, Arch, Manjaro, Fedora, CentOS
-Stream, Rocky, Alma, openSUSE, Kali, Parrot, Tails, Knoppix,
-SystemRescue, Alpine, Void, Gentoo, Slax, TinyCore, Clonezilla, GParted,
-Mint, elementary, Pop!_OS. Unrecognized ISOs chainload via GRUB's
-standard `loopback.cfg` mechanism — no special-case handling required.
+A rootfs needs a kernel in `<dir>/boot` (`vmlinuz-*`, `vmlinuz` or
+`bzImage`) and, for a modular kernel, the matching
+`<dir>/lib/modules/<version>`. The host needs busybox and cpio to build
+the initramfs. Extra kernel arguments go in `<dir>/.drivestage/cmdline`
+(appended to `rw`; `"`, `$`, `\` and backquotes are refused because the
+line ends up inside a GRUB string). Directory names may use letters,
+digits, `.`, `_`, `+` and `-`.
+
+### Boot loaders
+
+GRUB is the only loader that can open ISO files, so GRUB always boots the
+payloads and is always the BIOS loader. On UEFI the drive can start with
+systemd-boot, Limine (8 or newer) or rEFInd instead; each gets one entry
+that chainloads the DriveStage GRUB at `/EFI/drivestage/grubx64.efi`.
+Switch at any time with `blkstage.sh bootloader` or the GUI's
+Bootloader page.
 
 ## Repository layout
 
 ```
 drivestage/
-├── README.md                  ← this document
-├── QUICKSTART.md              ← 5-minute getting started guide
-├── BLOG.md                    ← design rationale and architecture deep-dive
-├── LICENSE                    ← MIT
-├── CONTRIBUTING.md            ← development setup, conventions
-├── SECURITY.md                ← threat model, disclosure process
-├── CHANGELOG.md               ← release history
-├── QA_REPORT.md               ← MoE production-readiness review
-├── Makefile                   ← build / test / install / dist targets
-│
+├── README.md, QUICKSTART.md, BLOG.md, CHANGELOG.md, QA_REPORT.md
+├── CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE (MIT)
+├── Makefile                  build / test / install / dist targets
+├── Cargo.toml, Cargo.lock    cargo workspace (member: gui)
 ├── scripts/
-│   ├── blkstage.sh            ← the engine (BlkStage, single bash file)
-│   ├── test_distro_detection.sh   ← 30 distro-pattern unit tests
-│   └── test_loop_device.sh    ← end-to-end loop-device smoke test
-│
-└── gui/                       ← optional Rust + Iced companion app
-    ├── README.md              ← GUI-specific documentation
-    ├── Cargo.toml
-    ├── Cargo.lock
-    ├── assets/
-    │   └── blkstage.sh        ← bundled copy of the engine
+│   ├── blkstage.sh               the engine
+│   ├── test_distro_detection.sh  distro filename patterns (no root)
+│   ├── test_loop_device.sh       setup/deploy/list/umount on a loop device (root)
+│   └── test_qemu_boot.sh         boots a rootfs in QEMU: BIOS, UEFI, UEFI via systemd-boot (root)
+└── gui/
+    ├── README.md
+    ├── assets/blkstage.sh    copy of the engine bundled into the binary
     └── src/
-        ├── main.rs            ← bootstrap
-        ├── app.rs             ← top-level state, Message enum
-        ├── theme.rs           ← dark tech utility palette
-        ├── core/              ← disk, sudo, bootloader, payload modules
-        └── ui/                ← 5 page modules + widget helpers
+        ├── main.rs, app.rs, theme.rs
+        ├── core/             engine runner, sudo, disks, payloads, loaders
+        └── ui/               setup, payloads, bootloader, menu editor, diagnostics
 ```
 
-## Two interfaces, one engine
-
-### CLI — the bash engine (BlkStage)
-
-The minimal path. No Rust toolchain required. The engine is a single
-self-contained file.
+## Command line
 
 ```bash
-# Provision a USB drive (one-time)
+# Provision a drive (wipes it)
 sudo ./scripts/blkstage.sh setup /dev/sdX
 
-# Copy ISOs onto the drive — no scan command required
-sudo ./scripts/blkstage.sh deploy /dev/sdX ubuntu-24.04.iso
-sudo ./scripts/blkstage.sh deploy /dev/sdX archlinux-2026.08.01-x86_64.iso
+# Add payloads
+sudo ./scripts/blkstage.sh deploy /dev/sdX ubuntu-24.04-desktop-amd64.iso
+sudo ./scripts/blkstage.sh deploy /dev/sdX my-rootfs.tar.zst
 
-# Or mount it and copy by hand (every other command unmounts when it exits)
+# Or copy by hand, then prepare any tarballs/rootfs directories
 sudo ./scripts/blkstage.sh mount /dev/sdX
 sudo cp debian-live-12.5.0-amd64-gnome.iso /mnt/drivestage/payload/payloads/isos/
+sudo ./scripts/blkstage.sh scan /dev/sdX        # only needed for tarballs/rootfs
 sudo ./scripts/blkstage.sh umount /dev/sdX
 
-# Eject and boot — GRUB auto-discovers
-sudo eject /dev/sdX
+# See what is on it, and which loaders are installed
+sudo ./scripts/blkstage.sh list /dev/sdX
+sudo ./scripts/blkstage.sh status /dev/sdX
+
+# Use systemd-boot as the UEFI menu (BIOS stays GRUB)
+sudo ./scripts/blkstage.sh bootloader /dev/sdX systemd-boot
 ```
 
-Eight subcommands: `setup`, `deploy`, `scan`, `list`, `shell`, `mount`,
-`umount`, `clean`.
-Run `./scripts/blkstage.sh --help` for the full reference.
+Commands: `setup`, `deploy`, `scan`, `list`, `shell`, `mount`, `umount`,
+`bootloader`, `status`, `clean`, and the GUI helpers `inventory`,
+`remove`, `read-custom`, `write-custom`. `./scripts/blkstage.sh --help`
+documents each one and every environment variable (`ESP_SIZE_MB`,
+`BIOS_BOOT_SIZE_MB`, `PAYLOAD_SIZE_MB`, `PAYLOAD_LABEL`, `ESP_LABEL`,
+`GRUB_UEFI`, `GRUB_BIOS`, `UEFI_MENU`, `DS_PROGRESS`, `NO_COLOR`,
+`MOUNT_BASE`, `CONF_FILE`, `ASSUME_YES`).
 
-### GUI — the Rust companion (drivestage-gui)
+Every command except `mount` and `shell` flushes the drive and unmounts
+it before exiting, also when interrupted (Ctrl-C or SIGTERM: exit codes
+130 and 143). An interrupted copy leaves no partial file.
 
-A native desktop application for users who want a visual interface.
-Wraps the bash engine with a dark-tech-utility themed UI featuring a
-setup wizard, payload manager, bootloader switcher, menu editor, and
-diagnostics.
+## GUI
+
+`drivestage-gui` runs every disk operation through the engine, so the
+two always agree. Pages: Setup (layout, labels, UEFI menu, typed
+confirmation, progress, cancel), Payloads (drag and drop, file picker,
+copy progress, cancel, delete, eject), Bootloader (current loaders,
+switch the UEFI menu), Menu Editor (`custom.cfg`, checked with
+`grub-script-check` before saving) and Diagnostics (properties,
+partition table, SMART).
 
 ```bash
-cd gui
 cargo build --release
 ./target/release/drivestage-gui
 ```
 
-See [`gui/README.md`](gui/README.md) for build and usage instructions.
+See [`gui/README.md`](gui/README.md).
 
-## Design principles
+## Safety
 
-1. **Linux-native.** Ext4, GRUB2, bash, systemd-aware. No cross-platform shims.
-2. **Drop-and-boot.** GRUB discovers payloads at boot time. No host-side menu generation for ISOs.
-3. **Safe by default.** The engine refuses to touch the OS disk and requires typed confirmation for destructive operations.
-4. **Single-file engine.** The bash script is one self-contained file. Dependencies are standard Linux utilities.
-5. **Optional GUI.** The Rust app is a thin wrapper. The engine operates standalone.
-6. **Multiple bootloader support.** GRUB2 by default and the only loader that boots deployed ISOs; systemd-boot, Limine and rEFInd can be installed from the GUI but are experimental (they cannot loop-mount ISO files).
+- The engine refuses a disk that holds any system mount (`/`, `/boot`,
+  `/usr`, `/var`, `/home`, `/etc`, `/efi`, `/opt`, `/srv` or below) or
+  active swap, on any partition or device stacked on one (LUKS, LVM).
+- Before wiping it unmounts the disk's other mounts and refuses while
+  LUKS, LVM, RAID or multipath holders are open.
+- Destructive commands ask for confirmation (`ASSUME_YES=1` skips it);
+  the GUI asks you to type the device name.
+- `grub-install` runs with `--no-nvram` and `bootctl` with
+  `--variables=no`: the host's firmware boot entries are never touched.
+- The GUI lists only removable drives (loop devices with
+  `DRIVESTAGE_ALLOW_LOOP=1`) that are writable and not in use by the
+  system.
 
 ## Requirements
 
-### Bash engine
+Engine: bash 4.4+, util-linux (sfdisk, wipefs, lsblk, findmnt, blockdev,
+losetup), dosfstools, e2fsprogs, GRUB 2 with the `x86_64-efi` and
+`i386-pc` platforms, rsync, tar.
 
-Standard Linux utilities present on any modern distribution:
+Optional: busybox, cpio, gzip and kmod (rootfs payloads); zstd, xz or
+bzip2 (compressed tarballs); smartmontools (Diagnostics); systemd-boot,
+Limine 8+ or rEFInd (other UEFI menus); qemu and edk2-ovmf
+(`test_qemu_boot.sh`).
 
-```
-bash 4+, parted, sfdisk, mkfs.fat, mkfs.ext4, blkid, findmnt,
-grub-install (with x86_64-efi and i386-pc modules), tar, rsync, wipefs
-```
-
-Optional: `smartctl` for diagnostics; `bootctl`, `limine`, `refind-install` for non-GRUB2 bootloaders.
-
-### GUI
-
-- Rust 1.75+ ([rustup](https://rustup.rs))
-- All bash engine dependencies
-- Linux desktop (Wayland or X11)
+GUI: Rust 1.88+, an X11 or Wayland desktop, and sudo (or running as
+root).
 
 ## Installation
 
-### From source
-
 ```bash
 git clone https://git.dcos.net/dcosnet/DriveStage.git
-cd drivestage
-
-# CLI — install the engine on PATH as the `drivestage` command
-sudo cp scripts/blkstage.sh /usr/local/bin/drivestage
-sudo chmod +x /usr/local/bin/drivestage
-
-# GUI — build with cargo
-cd gui
-cargo build --release
-sudo cp target/release/drivestage-gui /usr/local/bin/
-sudo mkdir -p /usr/local/lib/drivestage
-sudo cp assets/blkstage.sh /usr/local/lib/drivestage/
+cd DriveStage
+make
+sudo make install            # PREFIX=/usr by default; DESTDIR= for packaging
 ```
 
-### Via cargo install (GUI)
+This installs `/usr/bin/drivestage` (the engine), `/usr/bin/drivestage-gui`
+and `/usr/lib/drivestage/blkstage.sh` (the engine copy the GUI uses).
+
+## Testing
 
 ```bash
-cargo install --git https://git.dcos.net/dcosnet/DriveStage
+make test                                         # distro patterns + cargo test
+sudo TEST_IMG=/path/to/scratch.img scripts/test_loop_device.sh
+sudo TEST_DIR=/path/to/scratch     scripts/test_qemu_boot.sh
 ```
+
+The root tests work on loop devices backed by files; never point them at
+a real disk. `gui/src/core/engine.rs` documents an ignored end-to-end
+test of the GUI's engine runner (`live_engine_flow`) for a scratch loop
+device.
 
 ## Documentation
 
-- [`QUICKSTART.md`](QUICKSTART.md) — 5-minute getting started guide
-- [`BLOG.md`](BLOG.md) — design rationale and architecture deep-dive
-- `./scripts/blkstage.sh --help` — full CLI reference
-- [`gui/README.md`](gui/README.md) — GUI build, install, and usage
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — development setup and conventions
-- [`SECURITY.md`](SECURITY.md) — threat model and disclosure process
-- [`CHANGELOG.md`](CHANGELOG.md) — release history
-- [`QA_REPORT.md`](QA_REPORT.md) — MoE production-readiness review
+- [`QUICKSTART.md`](QUICKSTART.md) — first drive in five minutes
+- [`BLOG.md`](BLOG.md) — design notes
+- [`gui/README.md`](gui/README.md) — GUI build and usage
+- [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md),
+  [`CHANGELOG.md`](CHANGELOG.md), [`QA_REPORT.md`](QA_REPORT.md)
+
+## Adding a distro
+
+Distro detection lives in two places that must match: the `ds_iso_entry`
+function in the `grub.cfg` template (`generate_grub_main_cfg` in
+`scripts/blkstage.sh`) and `detect_distro_profile` in the same file. Add
+a clause to each and a case to `scripts/test_distro_detection.sh`.
 
 ## License
 
@@ -210,20 +213,5 @@ MIT — see [`LICENSE`](LICENSE).
 
 ## Attribution
 
-Inspired by Easy2Boot and RMPrepUSB by Steve Si. Independent implementation; no derived code.
-
-## Contributing
-
-Pull requests welcome. The codebase prioritizes readability:
-
-- The bash engine is a single file — direct to read, direct to modify.
-- The Rust GUI separates core logic from UI pages.
-- Distro boot parameters live in one location: the `ds_iso_entry` function
-  in the auto-scan `grub.cfg`, mirrored by the `detect_distro_profile`
-  function in the bash engine.
-
-Adding support for a new distro requires a single `case` clause in
-`detect_distro_profile` (in `scripts/blkstage.sh`) and a matching
-`regexp` clause in the GRUB `grub.cfg` template generated by
-`generate_grub_main_cfg`. The test suite at
-`scripts/test_distro_detection.sh` verifies 30+ patterns.
+Inspired by Easy2Boot and RMPrepUSB by Steve Si. Independent
+implementation; no derived code.

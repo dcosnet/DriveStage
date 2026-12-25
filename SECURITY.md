@@ -7,11 +7,8 @@ receives security fixes.
 
 | Version | Supported          | Notes                                |
 |---------|--------------------|--------------------------------------|
-| 0.2.x   | :white_check_mark: | Current release line                 |
-| 0.1.x   | :x:                | EOL — upgrade to 0.2.x               |
-| < 0.1   | :x:                | Never released                       |
-
-When 0.4.0 ships, 0.2.x will move to a 30-day security-only window before EOL.
+| 0.6.x   | :white_check_mark: | Current release line                 |
+| < 0.6   | :x:                | Upgrade to 0.6.x                     |
 
 ---
 
@@ -71,9 +68,9 @@ with the same caution as `dd`, `mkfs`, or `parted`. The realistic threats are:
 1. **Wrong-device wipe.** The user runs `setup` against a path that turns out
    to be the OS disk, an LVM member, or a LUKS-backed device. Data loss is
    total and unrecoverable.
-2. **Credential exposure.** The GUI captures the user's sudo password to run
-   the engine. A leak (logs, core dump, swap, /proc/<pid>/environ) discloses
-   it to other local users or to anyone with later physical access.
+2. **Credential exposure.** When sudo needs a password, the GUI asks for it
+   to run the engine. A leak (logs, core dump, swap, /proc/<pid>/environ)
+   discloses it to other local users or to anyone with later physical access.
 3. **Tampered config file.** `blkstage.sh` sources an optional
    `CONF_FILE` (`/etc/drivestage.conf`). A world-writable or non-root-owned
    conf file is a local privilege escalation vector — any user could plant
@@ -88,51 +85,66 @@ with the same caution as `dd`, `mkfs`, or `parted`. The realistic threats are:
    malicious code into the GUI binary.
 
 The tool is **not** designed to defend against an attacker with write access
-to the drivestage installation itself (`/usr/local/bin/drivestage`,
-`/usr/local/lib/drivestage/`, or the git checkout). At that point the
-attacker already has the privileges the tool runs with.
+to the drivestage installation itself (`/usr/bin/drivestage`,
+`/usr/lib/drivestage/`, or the git checkout), or against code already
+running as the desktop user: such code can wait for the user's sudo
+credentials as easily as DriveStage can. When no system copy is installed
+the GUI writes its built-in engine to a 0700 directory of the user
+(`$XDG_RUNTIME_DIR/drivestage`) and runs it from there; install the
+system copy to keep the script root-owned.
 
 ---
 
 ## Security measures in place
 
-The following mitigations are present in 0.2.x. Each is documented in
+The following mitigations are present in 0.6.x. Each is documented in
 [`CHANGELOG.md`](./CHANGELOG.md) and tested where feasible.
 
 ### Disk safety
 
-- **`guard_root_disk`** refuses to operate on the device hosting `/`. It walks
-  the `lsblk PKNAME` chain so it also catches the OS disk when root sits on
-  LVM, LUKS, or mdadm. A second check blocks any device whose `PKNAME` chain
-  mentions `crypt`, `lvm`, `md`, or `dm-`.
-- **Typed confirmation.** `setup` requires the user to type the device name
-  verbatim before any destructive operation begins.
-- **Recursive unmount.** `unmount_all` uses `umount -R` so nested mounts under
-  `/mnt/drivestage/*` are cleaned up before re-partitioning.
-- **Free-space check.** `deploy_payload` verifies sufficient free space on the
-  payloads partition before invoking `rsync`.
-- **Cleanup trap.** A trap on `EXIT`/`INT`/`TERM` calls `unmount_all` so a
-  Ctrl-C mid-deploy doesn't leave partitions mounted and confusingly writable.
+- **`guard_root_disk`** walks the disk, its partitions and every device
+  stacked on them (`lsblk`), and refuses the disk when any of them backs a
+  system mount (`/`, `/boot`, `/usr`, `/var`, `/home`, `/etc`, `/efi`,
+  `/opt`, `/srv` or below) or active swap. This covers root on LUKS or LVM.
+- **`release_for_wipe`** runs before `setup` and `clean`: it refuses while
+  a LUKS, LVM, RAID, device-mapper or multipath holder is open on the disk,
+  and unmounts every other mount of the disk (stopping if one is busy).
+- **Typed confirmation.** `setup` and `clean` require the device name
+  before any destructive operation begins; the GUI asks for it too.
+- **Host firmware untouched.** `grub-install --no-nvram`, `bootctl
+  --variables=no`.
+- **Free-space check.** `deploy` verifies free space before copying,
+  and warns when a tarball and its extraction may not both fit.
+- **Clean interruption.** Long steps run in their own process group.
+  INT/TERM stop the step at once, remove a partial copy, flush the drive,
+  unmount it, and exit 130/143.
+- **Shared mountpoint.** Drives are mounted under one `MOUNT_BASE`; the
+  engine refuses to mount over a mountpoint that holds another drive.
+- **Payload removal is confined.** `remove` accepts only
+  `/payloads/{isos,rootfs,rootfs_tarballs,images}/<name>` (no `..`, no
+  nested paths).
+- **`custom.cfg` is checked.** `write-custom` runs `grub-script-check` and
+  installs the file atomically.
 
 ### Credential handling
 
 - **`Zeroizing<String>`** wraps the sudo password in the GUI (`core/sudo.rs`).
-  The string is zeroized on drop — never written to logs, never serialized,
-  never sent across an IPC channel that persists.
-- **`flock`-based single-instance lock.** Concurrent invocations are refused
-  with an explicit error rather than racing on shared state.
+  It is zeroized when cleared or dropped, and never logged or serialized.
+  The GUI uses no password at all when it runs as root or `sudo -n` works.
 - **No password on the command line.** The script never accepts a password as
-  an argument or environment variable; the GUI passes it through `sudo -S`'s
-  stdin only.
+  an argument or environment variable; the GUI passes it on `sudo -S`'s
+  stdin only, with `-k` so no sudo timestamp is relied on.
+- **`flock` single-run lock.** A second engine run (CLI or GUI) is refused
+  while one is working; the kernel releases the lock when the run ends.
 
 ### Configuration file safety
 
 - **`CONF_FILE` ownership and mode validation.** Before sourcing
   `/etc/drivestage.conf`, the script verifies:
-  - Owner is `root:root`.
-  - Mode is `0644` or stricter (no group/other write).
-  - File is a regular file (not a symlink, FIFO, or device node).
-  Failure aborts before sourcing.
+  - Owner is root (uid 0).
+  - Neither group nor others can write it.
+  - It is a regular file, not a symlink, FIFO, or device node.
+  Otherwise it prints a warning and does not source the file.
 
 ### Build & supply chain
 
@@ -141,22 +153,22 @@ The following mitigations are present in 0.2.x. Each is documented in
 - **Dependabot** opens PRs for cargo + GitHub Actions dependency updates on a
   weekly cadence (see [`.github/dependabot.yml`](./.github/dependabot.yml)).
 - **CI gate.** Every push and PR runs `fmt`, `clippy -D warnings`, `test`,
-  `build --release`, `shellcheck`, `bash-tests`, and MSRV check on Rust 1.75
+  `build --release`, `shellcheck`, `bash-tests`, and MSRV check on Rust 1.88
   and stable (see [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)).
 
 ---
 
 ## Hardening recommendations for users
 
-- Install the script to a root-owned, mode-0755 location
-  (`/usr/local/bin/drivestage`).
+- Install with `sudo make install`, which puts the engine in root-owned
+  `/usr/bin/drivestage` and `/usr/lib/drivestage/blkstage.sh`.
 - If you use `/etc/drivestage.conf`, `chown root:root` it and `chmod 0644`
-  it. The script will refuse to source it otherwise.
+  it. The script refuses to source it otherwise.
 - Run the GUI as your normal user, not as root. The GUI escalates via `sudo`
   only when needed; running it as root skips the privilege boundary.
 - Verify the device path with `lsblk` before each `setup`. The script's
-  `guard_root_disk` catches the OS disk — it does **not** catch a second data
-  disk you care about.
+  guards catch disks the system is using; they do **not** catch an
+  unmounted data disk you care about.
 - Don't leave a drivestage stick plugged into a multi-user host. The
   payloads partition is world-readable ext4 by default.
 

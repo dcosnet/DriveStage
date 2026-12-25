@@ -1,161 +1,133 @@
 # drivestage-gui
 
-> A native Rust + Iced desktop application for building DriveStage drives on Linux. Inspired by Easy2Boot and RMPrepUSB. Built from scratch for the ext4/UEFI era.
+> Rust + Iced desktop app for building DriveStage drives on Linux.
 
 **Author:** Jeremy Anderson <info@dcos.net> — [dcos.net](https://dcos.net)
 
-A native Rust + [Iced](https://github.com/iced-rs/iced) desktop application that wraps the bundled [`blkstage.sh`](assets/blkstage.sh) bash script with a dark-tech-utility UI. Designed for sysadmins, distro-hoppers, and rescue-stick builders who want a Linux-native visual interface for DriveStage provisioning.
+`drivestage-gui` is a front end for the DriveStage engine
+([`blkstage.sh`](assets/blkstage.sh)). Every operation that touches a
+drive runs the engine through sudo, so the GUI and the command line
+always behave the same and share the same safety checks.
 
-## Features
+## Pages
 
-- **Drive setup wizard** — select a removable disk, configure ESP size and labels, install GRUB2, with live progress streaming
-- **Payload manager** — drag-and-drop ISOs and tarballs, view sizes, delete, eject (GRUB auto-discovers at boot)
-- **Bootloader switcher** — install GRUB2, systemd-boot, Limine, or rEFInd per-drive
-- **Custom menuentry editor** — edit `/boot/grub/custom.cfg` with a monospace editor
-- **Drive diagnostics** — SMART attributes, partition table dump, filesystem UUID and label browser
-- **Dark tech utility theme** — btop/htop-inspired palette, monospace accents, dense information display
-- **sudo authentication** — password cached in-memory for the session; never written to disk
+- **Setup** — ESP, BIOS boot and payload sizes with a layout preview,
+  filesystem labels, BIOS/UEFI GRUB targets and the UEFI menu (GRUB,
+  systemd-boot, Limine, rEFInd; only installed ones can be chosen).
+  You type the device name to confirm. Shows the engine's step progress
+  and can be cancelled; a cancelled setup leaves the drive unmounted
+  and says it is incomplete.
+- **Payloads** — the drive's ISOs, root filesystems (prepared or not),
+  tarballs and disk images, read from the engine. Add files with the
+  picker or by dropping them on the window; they are queued and copied
+  one at a time with a progress bar and a Cancel button. Delete asks
+  first. Eject unmounts the drive.
+- **Bootloader** — which loader starts the drive on UEFI and BIOS,
+  whether the chainload GRUB is present, and a button per UEFI menu.
+  BIOS always stays GRUB.
+- **Menu Editor** — loads `boot/grub/custom.cfg` from the drive and
+  saves it back through the engine, which runs `grub-script-check`
+  first and refuses a file with errors (the messages are shown).
+- **Diagnostics** — drive properties, partitions and stacked devices
+  with labels and UUIDs, the `sfdisk` dump and `smartctl` output with
+  its status bits explained.
 
-## Architecture
+The device list refreshes every 3 seconds while nothing runs and
+shows only removable, writable drives that the system is not using.
+Device selection is locked while a job runs. Closing the window during
+a job cancels it and waits for the engine to clean up.
 
-Hybrid design. Rust core for disk discovery, UI state, and async orchestration. Bash delegation for GRUB install and tarball extraction via the bundled `blkstage.sh`.
+## Privileges
+
+At start the GUI checks whether it runs as root, whether `sudo -n`
+works, or whether sudo needs a password. In the last case it asks for
+the password when a drive operation first needs it, checks it with
+`sudo -v`, and keeps it in memory (zeroed when cleared) for the
+session. It is never written to disk or passed on a command line.
+
+## Layout
 
 ```
 src/
-├── main.rs                  # Bootstrap, iced::Application entry
-├── app.rs                   # Top-level state, Message enum, update/view
-├── theme.rs                 # Dark tech utility color palette
+├── main.rs            window setup
+├── app.rs             state, messages, device list, password prompt, log panel
+├── theme.rs           palette and Iced theme
 ├── core/
-│   ├── mod.rs               # Re-exports
-│   ├── error.rs             # AppError enum (thiserror)
-│   ├── sudo.rs              # sudo wrapper with stdout streaming
-│   ├── disk.rs              # lsblk -J parsing, drive detection, SMART
-│   ├── bootloader.rs        # GRUB2/systemd-boot/Limine/rEFInd dispatch
-│   ├── payload.rs           # Deploy/scan/list payloads
-│   └── script.rs            # Resolve bundled blkstage.sh path
-├── ui/
-│   ├── mod.rs               # Re-exports + Effect type alias
-│   ├── setup.rs             # Drive setup wizard page
-│   ├── payload.rs           # Payload manager page
-│   ├── bootloader.rs        # Bootloader switcher page
-│   ├── menu_editor.rs       # Custom menuentry editor
-│   ├── diagnostics.rs       # Drive diagnostics page
-│   └── widgets.rs           # Custom button style sheet helpers
-└── assets/
-    └── blkstage.sh     # Bundled bash script (the engine)
+│   ├── engine.rs      engine jobs: argv, progress parsing, streaming, cancel
+│   ├── sudo.rs        root / sudo -n / sudo -S runner, line splitting, cancel
+│   ├── script.rs      finds blkstage.sh
+│   ├── disk.rs        lsblk parsing and the wipe-safety check
+│   ├── payload.rs     engine inventory parsing
+│   ├── bootloader.rs  UEFI menu choices and their host requirements
+│   └── error.rs
+└── ui/                one module per page, plus shared widgets
 ```
 
 ## Build
 
-Requires Rust 1.75+ and system dependencies for the bash script.
-
-### System dependencies
-
-#### Debian / Ubuntu
-
-```bash
-sudo apt install parted dosfstools e2fsprogs grub-pc-bin grub-efi-amd64-bin \
-    util-linux rsync tar smartmontools
-```
-
-#### Fedora
-
-```bash
-sudo dnf install parted dosfstools e2fsprogs grub2-pc grub2-efi-x64 grub2-tools grub2-common \
-    util-linux rsync tar smartmontools
-```
-
-#### Arch Linux
-
-```bash
-sudo pacman -S parted dosfstools e2fsprogs grub efibootmgr \
-    util-linux rsync tar smartmontools
-```
-
-### Build the GUI
+Rust 1.88 or newer. From the repository root:
 
 ```bash
 cargo build --release
-# Binary: target/release/drivestage-gui
+./target/release/drivestage-gui
 ```
+
+The engine's own tools must be installed (see the top-level
+[`README.md`](../README.md)).
 
 ## Install
 
-### From source
+`sudo make install` at the repository root installs
+`/usr/bin/drivestage-gui` and `/usr/lib/drivestage/blkstage.sh`.
+
+The GUI finds the engine in this order:
+
+1. `$DRIVESTAGE_SH`, which must name an existing file;
+2. `/usr/lib/drivestage/blkstage.sh`;
+3. the copy built into the binary, written to a private 0700 directory
+   (`$XDG_RUNTIME_DIR/drivestage`, else the user cache directory).
+
+The current directory is never searched.
+
+## Environment
+
+| Variable | Effect |
+|---|---|
+| `DRIVESTAGE_SH` | engine script to run |
+| `DRIVESTAGE_ALLOW_LOOP=1` | list loop devices too (for testing with image files) |
+| `RUST_LOG` | log level for messages on stderr (`info`, `debug`) |
+| `ICED_BACKEND=tiny-skia` | software rendering, for machines without working GPU drivers |
+
+## Testing
 
 ```bash
-cargo install --path .
+cargo test                       # unit tests
 ```
 
-Or from git:
+`src/core/engine.rs` holds an ignored end-to-end test,
+`live_engine_flow`, that runs setup, deploy (with progress and a
+cancel), inventory, status, a UEFI menu switch, the custom.cfg round
+trip and remove against a scratch loop device. The comment above it
+shows how to run it. Never point it at a real disk.
 
-```bash
-cargo install --git https://git.dcos.net/dcosnet/DriveStage
-```
-
-The binary locates `blkstage.sh` by searching the following paths in order:
-
-1. `$DRIVESTAGE_SH` environment variable
-2. `./assets/blkstage.sh` (development mode)
-3. `~/.local/share/drivestage/blkstage.sh` (cargo install layout)
-4. `/usr/lib/drivestage/blkstage.sh` or `/usr/local/lib/drivestage/blkstage.sh`
-
-For cargo install, copy the script to the data directory:
-
-```bash
-mkdir -p ~/.local/share/drivestage/
-cp assets/blkstage.sh ~/.local/share/drivestage/
-```
-
-## Usage
-
-```bash
-# Launch the GUI (prompts for sudo password when required)
-drivestage-gui
-```
-
-Workflow:
-
-1. Click **Authenticate** to enter your sudo password (cached for the session)
-2. Open the **Setup** tab, select a removable disk, configure options, type the device name to confirm
-3. Click **PROVISION DRIVE** — the script partitions, formats, and installs GRUB2
-4. Open the **Payloads** tab, click **Add files...** or drag-and-drop ISOs
-5. Eject the USB and boot — GRUB auto-discovers payloads
-
-## Bootloader support
-
-| Bootloader | BIOS | UEFI | Installer binary |
-|---|---|---|---|
-| GRUB2 | Yes | Yes | `grub-install` |
-| systemd-boot | No | Yes | `bootctl` |
-| Limine | Yes | Yes | `limine` |
-| rEFInd | No | Yes | `refind-install` |
-
-GRUB2 is the default and matches the bash script's dual-target install. The remaining bootloaders install via their respective binaries.
-
-## Theme — Dark Tech Utility
-
-Inspired by btop, htop, and the Tokyo Night palette:
+## Theme
 
 | Token | Hex | Use |
 |---|---|---|
-| `BG_DEEP` | `#121318` | App background |
-| `BG_SURFACE` | `#1a1d24` | Cards, panels |
-| `BG_ELEVATED` | `#222633` | Inputs, hover |
-| `ACCENT` | `#4dbcd9` | Primary actions |
-| `OK` | `#6bcc7d` | Success |
-| `WARN` | `#f2bf4d` | Warnings |
-| `DANGER` | `#ed616b` | Destructive actions |
-| `FG_BRIGHT` | `#edeef0` | Primary text |
-| `FG_MUTED` | `#9ea8bc` | Secondary text |
-| `FG_DIM` | `#6b7588` | Tertiary text |
+| `BG_DEEP` | `#0e0f14` | window background |
+| `BG_SURFACE` | `#161920` | cards, panels |
+| `BG_ELEVATED` | `#1e2228` | inputs |
+| `ACCENT` | `#4dbcd9` | primary actions |
+| `OK` | `#4fdc73` | success |
+| `WARN` | `#f5c24f` | warnings |
+| `DANGER` | `#f26b75` | destructive actions |
+| `FG_BRIGHT` | `#f1f2f6` | primary text |
+| `FG_MUTED` | `#b4bbc8` | secondary text |
+| `FG_DIM` | `#8b94a4` | tertiary text |
 
-All UI text uses `Font::MONOSPACE` for the sysadmin-tool aesthetic.
+Text colours meet WCAG AA contrast on the backgrounds (checked by unit
+tests in `theme.rs`).
 
 ## License
 
 MIT — see [`../LICENSE`](../LICENSE).
-
-## Attribution
-
-Inspired by Easy2Boot and RMPrepUSB by Steve Si. Independent implementation; no derived code.

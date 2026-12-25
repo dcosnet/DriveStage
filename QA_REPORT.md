@@ -2,9 +2,57 @@
 
 **Project:** DriveStage (backend: BlkStage / `blkstage.sh`; GUI: drivestage-gui)
 **Author:** Jeremy Anderson <info@dcos.net> — [dcos.net](https://dcos.net)
-**Review date:** 2026-08-29
-**Method:** MoE (Mixture of Experts) panel — five independent senior reviewers
-**Status:** v0.4.0 — APPROVED. Codename safety rename applied; QA refactor pass complete.
+**Latest review:** 2026-12-25, v0.6.0 (sections below it are the v0.4.0 review)
+**Status:** v0.6.0 — APPROVED.
+
+## v0.6.0 — unfinished features finished, safety edge cases
+
+Scope: replace partial and misleading features with real ones (rootfs
+boot, UEFI menus, GUI driven by the engine), make the engine safe on
+the edge cases below, and bring every document in line with the code.
+
+### Evidence (all on loop devices backed by image files)
+
+| Check | Result |
+|---|---|
+| `scripts/test_distro_detection.sh` | 30 / 30 |
+| `scripts/test_loop_device.sh` | 17 / 17 |
+| `scripts/test_qemu_boot.sh` | rootfs boots under SeaBIOS, OVMF UEFI, and OVMF through systemd-boot; `cmdline` arguments reach the kernel |
+| `cargo test` | 37 passed, 2 ignored (live tests) |
+| `live_engine_flow` (ignored test, run on a loop device) | pass: setup/deploy progress, cancel mid-copy, inventory, status, UEFI menu switch, custom.cfg check, remove, path traversal refused |
+| `cargo clippy --all-targets -D warnings`, `cargo fmt --check`, release build | clean |
+| Cancel: SIGTERM / SIGINT during setup and deploy | exit 143 / 130 within ~1 s, no partial file, drive unmounted |
+| Edge cases | 14 / 14: config files 646, 606, 664 and symlinks refused, 644 accepted; second concurrent run refused and allowed after; a mountpoint held by another drive is refused, the other drive stays mounted, no host path is touched; `cmdline` with GRUB-special characters ignored with a warning |
+| Wipe guards | disk behind a mounted dm device refused; open dm holder refused for `clean`; automounted partitions released before wiping |
+| GUI on a virtual X display | every page exercised: device list, setup with progress and cancel, payload delete with confirmation, UEFI menu switch and status, custom.cfg rejected with grub-script-check messages then saved, diagnostics, About |
+
+### Findings fixed in this pass
+
+| Severity | Finding |
+|---|---|
+| CRITICAL | A failed payload mount inside `$(...)` did not stop the engine; the ESP was then mounted at the host's `/boot/efi` |
+| HIGH | World-writable `/etc/drivestage.conf` (646/606) was sourced as root |
+| HIGH | Cancelling a copy could leave rsync running detached with the drive mounted |
+| HIGH | Wipe guard missed roots on LUKS/LVM and active swap; open holders were not checked |
+| HIGH | Rootfs entries could not boot (kernel mounted the whole partition as `/`); disk images were offered as bootable |
+| MEDIUM | Operating on one drive unmounted another; mounting stacked over another drive |
+| MEDIUM | Global `sync` stalled for minutes behind unrelated host I/O |
+| MEDIUM | GUI wrote drive files and ran installers itself, apart from the engine's checks |
+| LOW | `parted` required but unused; Makefile `install` path; CI MSRV; stale docs |
+
+### Not tested here
+
+- Real USB hardware and physical firmware (tested in QEMU with SeaBIOS and OVMF only).
+- Limine and rEFInd menus: neither is installed on the test host; the
+  GUI shows them as unavailable there. Their config generation is covered
+  by code review only.
+- The sudo password prompt path (the test host has passwordless sudo);
+  its parsing is unit tested.
+- shellcheck (not installed on the test host; CI runs it).
+
+---
+
+## v0.4.0 review
 
 ## Panel composition
 
@@ -92,7 +140,7 @@ The user panel directed the refactor pass to apply:
 | Standard | Application | Status |
 |---|---|---|
 | PEP 868 (Python style, applied to Rust) | Naming, indentation, imports | Aligned — `cargo fmt` clean target preserved |
-| POSIX sh | Bash engine uses bash 4+ intentionally (arrays, `[[`, `=~`, `local -A`) | Bashisms are deliberate; documented in header comment |
+| POSIX sh | Bash engine uses bash 4.4+ intentionally (arrays, `[[`, `=~`, `local -A`) | Bashisms are deliberate; documented in header comment |
 | SEI CERT (applied to Rust) | Error propagation via `Result<T, AppError>`, `?` operator, no `unwrap` on user input | Aligned where practical for a systems tool |
 | MISRA-C:2012 (applied where sensible) | Single exit point per function where feasible, limited dynamic allocation, explicit types | Aligned where practical for a systems tool |
 
@@ -136,7 +184,7 @@ remain remediated in v0.4.0:
 
 | ID | Severity | Finding | Remediation |
 |---|---|---|---|
-| QA-1 | CRITICAL | LICENSE typo "grantsofar" | Canonical MIT text — verified |
+| QA-1 | CRITICAL | LICENSE typo "grantsofar" | Standard MIT text — verified |
 | QA-2 | CRITICAL | `scripts/test_distro_detection.sh` referenced but missing | Shipped (30 distro patterns, all passing under the new identifiers) |
 | QA-3 | CRITICAL | GRUB install failures silently demoted to warnings | Fatal via `die` — verified |
 | QA-4 | CRITICAL | `guard_root_disk` blind to LVM/LUKS/mdadm/dm-mapper | Walks `lsblk PKNAME` chain — verified |

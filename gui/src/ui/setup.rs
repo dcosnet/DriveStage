@@ -1,29 +1,29 @@
-//! Drive setup wizard page.
+//! Drive setup page.
 //!
 //! Workflow:
-//!   1. Pick a removable/USB device from the sidebar
-//!   2. Configure the partition layout: ESP size, BIOS boot size, payload
-//!      size (fill disk or fixed), labels, bootloader
-//!   3. Review the visual layout preview (validated against disk capacity)
-//!   4. Confirm (type the device name)
-//!   5. Run setup — partition + format + install bootloader + scan
-//!   6. Live progress bar + log streaming
+//!   1. Pick a removable device in the sidebar
+//!   2. Set the partition layout (ESP size, BIOS boot size, payload size or
+//!      fill disk, labels), boot targets and the UEFI menu
+//!   3. Check the layout preview (validated against the disk's capacity)
+//!   4. Confirm by typing the device name
+//!   5. Run setup: the engine partitions, formats, installs GRUB (and the
+//!      chosen UEFI menu) and writes the boot menu, reporting progress
+//!      that drives the bar; Cancel stops it.
 
 use iced::widget::{
     self, button, checkbox, column, container, progress_bar, row, text, text_input,
 };
 use iced::{Alignment, Command, Element, Font, Length, Padding};
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
-use super::Effect;
-use crate::core::{error::Result, BlockDevice, Bootloader, SudoSession};
+use super::Ctx;
+use crate::core::engine::{self, EngineEvent, Job};
+use crate::core::sudo::CancelHandle;
+use crate::core::{BlockDevice, Bootloader};
 use crate::theme::Palette;
 
-#[derive(Default)]
 pub struct SetupPage {
-    /// Raw text inputs — kept as strings so partial typing doesn't snap
-    /// back to defaults (the old u32-backed input did exactly that).
+    /// Raw text inputs, kept as strings so partial typing does not snap
+    /// back to a default.
     pub esp_size_input: String,
     pub bios_size_input: String,
     pub payload_fill_disk: bool,
@@ -37,7 +37,9 @@ pub struct SetupPage {
     pub running: bool,
     pub progress: f32,
     pub progress_label: String,
-    pub log_buffer: Arc<Mutex<Vec<String>>>,
+    pub last_step: String,
+    pub cancel: Option<CancelHandle>,
+    pub cancelling: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,9 +55,20 @@ pub enum SetupMessage {
     BootloaderPicked(Bootloader),
     ConfirmTextChanged(String),
     StartSetup,
-    Progress(f32, String),
-    LogLine(String),
-    SetupComplete(std::result::Result<(), String>),
+    Cancel,
+    Engine(EngineEvent),
+}
+
+impl SetupMessage {
+    pub fn needs_root(&self) -> bool {
+        matches!(self, SetupMessage::StartSetup)
+    }
+}
+
+impl Default for SetupPage {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SetupPage {
@@ -73,17 +86,53 @@ impl SetupPage {
             confirm_text: String::new(),
             running: false,
             progress: 0.0,
-            progress_label: "Idle".into(),
-            log_buffer: Arc::new(Mutex::new(Vec::new())),
+            progress_label: String::new(),
+            last_step: String::new(),
+            cancel: None,
+            cancelling: false,
         }
     }
 
-    pub fn update(
-        &mut self,
-        msg: SetupMessage,
-        disk: Option<&BlockDevice>,
-        sudo: &SudoSession,
-    ) -> (Option<Command<SetupMessage>>, Option<Effect<SetupMessage>>) {
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(h) = &self.cancel {
+            h.cancel();
+            self.cancelling = true;
+            self.progress_label = "Stopping…".into();
+        }
+    }
+
+    /// Check every input; Err carries the message to show.
+    fn validate(&self, disk: &BlockDevice) -> std::result::Result<LayoutPlan, String> {
+        let plan = compute_layout(
+            disk.size_bytes() / (1024 * 1024),
+            &self.esp_size_input,
+            &self.bios_size_input,
+            self.payload_fill_disk,
+            &self.payload_size_input,
+        );
+        if let Some(e) = &plan.error {
+            return Err(e.clone());
+        }
+        validate_labels(&self.esp_label, &self.payload_label)?;
+        validate_targets(self.install_uefi, self.install_bios, self.bootloader)?;
+        if !Bootloader::Grub2.available() {
+            return Err("grub-install is not installed on this computer.".into());
+        }
+        if !self.bootloader.available() {
+            return Err(format!(
+                "{}: {}.",
+                self.bootloader.label(),
+                self.bootloader.requirement()
+            ));
+        }
+        Ok(plan)
+    }
+
+    pub fn update(&mut self, msg: SetupMessage, ctx: &Ctx) -> Command<SetupMessage> {
         match msg {
             SetupMessage::EspSizeChanged(s) => self.esp_size_input = s,
             SetupMessage::BiosSizeChanged(s) => self.bios_size_input = s,
@@ -95,106 +144,95 @@ impl SetupPage {
             SetupMessage::ToggleUefi(b) => self.install_uefi = b,
             SetupMessage::BootloaderPicked(b) => self.bootloader = b,
             SetupMessage::ConfirmTextChanged(s) => self.confirm_text = s,
-            SetupMessage::Progress(p, label) => {
-                self.progress = p;
-                self.progress_label = label;
-            }
-            SetupMessage::LogLine(line) => {
-                let buf = self.log_buffer.clone();
-                tokio::spawn(async move {
-                    let mut g = buf.lock().await;
-                    g.push(line);
-                    let len = g.len();
-                    if len > 200 {
-                        g.drain(0..len - 200);
-                    }
-                });
-            }
+            SetupMessage::Cancel => self.cancel(),
             SetupMessage::StartSetup => {
-                if self.running {
-                    return (None, None);
+                if self.running || ctx.busy {
+                    return Command::none();
                 }
-                let dev = match disk {
-                    Some(d) => d.path.to_string_lossy().into_owned(),
-                    None => return (None, None),
+                let Some(disk) = ctx.disk else {
+                    return Command::none();
                 };
-
-                let dev_basename = std::path::Path::new(&dev)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if self.confirm_text != dev_basename {
-                    return (None, None);
+                if self.confirm_text != device_name(disk) {
+                    return Command::none();
                 }
-
-                let disk_mb = disk.map(|d| d.size_bytes() / (1024 * 1024)).unwrap_or(0);
-                let plan = compute_layout(
-                    disk_mb,
-                    &self.esp_size_input,
-                    &self.bios_size_input,
-                    self.payload_fill_disk,
-                    &self.payload_size_input,
-                );
-                if !plan.valid {
-                    return (None, None);
-                }
-                if let Err(msg) = validate_labels(&self.esp_label, &self.payload_label) {
-                    self.progress = 0.0;
-                    self.progress_label = msg;
-                    return (None, None);
-                }
-
-                self.running = true;
-                self.progress = 0.05;
-                self.progress_label = "Starting setup...".into();
-
-                let sudo = sudo.clone();
-                let payload_label = self.payload_label.clone();
-                let esp_label = self.esp_label.clone();
-                let bootloader = self.bootloader;
-                let install_bios = self.install_bios;
-                let install_uefi = self.install_uefi;
-
-                let effect: Effect<SetupMessage> = Box::pin(async move {
-                    match run_setup(
-                        &sudo,
-                        &dev,
-                        SetupOpts {
-                            esp_size_mb: plan.esp_mb as u32,
-                            bios_boot_mb: plan.bios_mb as u32,
-                            payload_size_mb: if plan.payload_fixed {
-                                plan.payload_mb
-                            } else {
-                                0
-                            },
-                            payload_label,
-                            esp_label,
-                            bootloader,
-                            install_bios,
-                            install_uefi,
-                        },
-                    )
-                    .await
-                    {
-                        Ok(()) => SetupMessage::SetupComplete(Ok(())),
-                        Err(e) => SetupMessage::SetupComplete(Err(e.to_string())),
+                let plan = match self.validate(disk) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.progress = 0.0;
+                        self.progress_label = e;
+                        return Command::none();
                     }
-                });
-                return (None, Some(effect));
-            }
-            SetupMessage::SetupComplete(res) => {
-                self.running = false;
-                self.progress = if res.is_ok() { 1.0 } else { 0.0 };
-                self.progress_label = match &res {
-                    Ok(()) => "Setup complete.".into(),
-                    Err(e) => format!("Setup failed: {}", e),
                 };
+                let flag = |b: bool| if b { "1" } else { "0" };
+                let job = Job::new("setup", &disk.path.to_string_lossy())
+                    .env("ESP_SIZE_MB", plan.esp_mb.to_string())
+                    .env("BIOS_BOOT_SIZE_MB", plan.bios_mb.to_string())
+                    .env(
+                        "PAYLOAD_SIZE_MB",
+                        if plan.payload_fixed {
+                            plan.payload_mb
+                        } else {
+                            0
+                        }
+                        .to_string(),
+                    )
+                    .env("PAYLOAD_LABEL", self.payload_label.clone())
+                    .env("ESP_LABEL", self.esp_label.clone())
+                    .env("GRUB_UEFI", flag(self.install_uefi))
+                    .env("GRUB_BIOS", flag(self.install_bios))
+                    .env("UEFI_MENU", self.bootloader.engine_name());
+                self.running = true;
+                self.cancelling = false;
+                self.progress = 0.0;
+                self.progress_label = "Starting setup…".into();
+                self.last_step.clear();
+                // Bring the progress bar (at the bottom of the page) into view.
+                return Command::batch([
+                    iced::widget::scrollable::snap_to(
+                        scroll_id(),
+                        iced::widget::scrollable::RelativeOffset::END,
+                    ),
+                    Command::run(engine::run(ctx.sudo, job), SetupMessage::Engine),
+                ]);
             }
+            SetupMessage::Engine(ev) => match ev {
+                EngineEvent::Started(h) => self.cancel = Some(h),
+                EngineEvent::Progress(f, label) => {
+                    self.progress = f;
+                    if !self.cancelling {
+                        self.progress_label = label;
+                    }
+                }
+                EngineEvent::Log(line) => {
+                    if line.starts_with("[*]") || line.starts_with("[+]") {
+                        self.last_step = line;
+                    }
+                }
+                EngineEvent::Done(res) => {
+                    self.running = false;
+                    self.cancel = None;
+                    self.cancelling = false;
+                    self.confirm_text.clear();
+                    match res {
+                        Ok(()) => {
+                            self.progress = 1.0;
+                            self.progress_label =
+                                "Setup complete. Add payloads on the Payloads tab.".into();
+                        }
+                        Err(e) if e == engine::CANCELLED => {
+                            self.progress_label =
+                                "Setup stopped. The drive is incomplete: run setup again before using it.".into();
+                        }
+                        Err(e) => self.progress_label = format!("Setup failed: {}", e),
+                    }
+                }
+            },
         }
-        (None, None)
+        Command::none()
     }
 
-    pub fn view(&self, disk: Option<&BlockDevice>) -> Element<'_, SetupMessage> {
+    pub fn view(&self, ctx: &Ctx) -> Element<'_, SetupMessage> {
+        let disk = ctx.disk;
         let title = text("DRIVE SETUP WIZARD")
             .size(16.0)
             .font(Font::MONOSPACE)
@@ -213,21 +251,26 @@ impl SetupPage {
         let opts = self.view_options();
         let preview = self.view_layout_preview(disk);
         let confirm = self.view_confirm(disk);
-        let actions = self.view_actions(disk);
+        let actions = self.view_actions(disk, ctx.busy);
 
-        let progress_section: Element<SetupMessage> = if self.running || self.progress > 0.0 {
-            column![
-                text(self.progress_label.clone())
-                    .size(12.0)
-                    .font(Font::MONOSPACE)
-                    .style(iced::theme::Text::Color(Palette::FG_MUTED)),
-                progress_bar(0.0..=1.0, self.progress).height(Length::Fixed(8.0)),
-            ]
-            .spacing(4.0)
-            .into()
-        } else {
-            row!().into()
-        };
+        let progress_section: Element<SetupMessage> =
+            if self.running || !self.progress_label.is_empty() {
+                column![
+                    text(self.progress_label.clone())
+                        .size(12.0)
+                        .font(Font::MONOSPACE)
+                        .style(iced::theme::Text::Color(Palette::FG_MUTED)),
+                    progress_bar(0.0..=1.0, self.progress).height(Length::Fixed(8.0)),
+                    text(self.last_step.clone())
+                        .size(11.0)
+                        .font(Font::MONOSPACE)
+                        .style(iced::theme::Text::Color(Palette::FG_DIM)),
+                ]
+                .spacing(4.0)
+                .into()
+            } else {
+                row!().into()
+            };
 
         column![
             title,
@@ -373,7 +416,7 @@ impl SetupPage {
         .align_items(Alignment::Center);
 
         let bootloader_pick = row![
-            text("Bootloader")
+            text("UEFI menu")
                 .size(12.0)
                 .style(iced::theme::Text::Color(Palette::FG_MUTED))
                 .width(Length::Fixed(150.0)),
@@ -393,22 +436,17 @@ impl SetupPage {
             .style(iced::theme::Text::Color(Palette::FG_DIM));
 
         let targets = row![
-            checkbox("BIOS (i386-pc)", self.install_bios)
+            checkbox("BIOS boot (GRUB i386-pc)", self.install_bios)
                 .on_toggle(SetupMessage::ToggleBios)
                 .size(13.0),
-            checkbox("UEFI (x86_64-efi)", self.install_uefi)
+            checkbox("UEFI boot (x86_64-efi)", self.install_uefi)
                 .on_toggle(SetupMessage::ToggleUefi)
                 .size(13.0),
         ]
         .spacing(20.0);
 
-        let mut content = column![
-            section_title,
-            esp_size_input,
-            bios_size_input,
-            payload_row,
-        ]
-        .spacing(10.0);
+        let mut content =
+            column![section_title, esp_size_input, bios_size_input, payload_row,].spacing(10.0);
 
         if !self.payload_fill_disk {
             content = content.push(payload_fixed_input);
@@ -473,18 +511,22 @@ impl SetupPage {
             col.into()
         };
 
-        container(column![section_title, body].spacing(10.0).padding(Padding::new(12.0)))
-            .style(|_t: &iced::Theme| widget::container::Appearance {
-                background: Some(iced::Background::Color(Palette::BG_SURFACE)),
-                border: iced::Border {
-                    color: Palette::BORDER,
-                    width: 1.0,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            })
-            .width(Length::Fill)
-            .into()
+        container(
+            column![section_title, body]
+                .spacing(10.0)
+                .padding(Padding::new(12.0)),
+        )
+        .style(|_t: &iced::Theme| widget::container::Appearance {
+            background: Some(iced::Background::Color(Palette::BG_SURFACE)),
+            border: iced::Border {
+                color: Palette::BORDER,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .into()
     }
 
     /// Proportional horizontal bar: ESP | BIOS boot | PAYLOADS | (free).
@@ -501,43 +543,44 @@ impl SetupPage {
             }
         };
 
-        let seg = |mb: u64, color: iced::Color, label: &'static str| -> Element<'static, SetupMessage> {
-            let units = portion(mb);
-            if units == 0 {
-                return row!().into();
-            }
-            // Only label segments wide enough to hold the text.
-            let show_label = (mb as f64) >= (plan.disk_mb as f64) * 0.10;
-            let content = if show_label {
-                column![
-                    text(label)
-                        .size(10.0)
-                        .font(Font::MONOSPACE)
-                        .style(iced::theme::Text::Color(Palette::BG_DEEP)),
-                    text(mib_human(mb))
-                        .size(9.0)
-                        .font(Font::MONOSPACE)
-                        .style(iced::theme::Text::Color(Palette::BG_DEEP)),
-                ]
-                .spacing(1.0)
-                .align_items(Alignment::Center)
-            } else {
-                column![]
+        let seg =
+            |mb: u64, color: iced::Color, label: &'static str| -> Element<'static, SetupMessage> {
+                let units = portion(mb);
+                if units == 0 {
+                    return row!().into();
+                }
+                // Only label segments wide enough to hold the text.
+                let show_label = (mb as f64) >= (plan.disk_mb as f64) * 0.10;
+                let content = if show_label {
+                    column![
+                        text(label)
+                            .size(10.0)
+                            .font(Font::MONOSPACE)
+                            .style(iced::theme::Text::Color(Palette::BG_DEEP)),
+                        text(mib_human(mb))
+                            .size(9.0)
+                            .font(Font::MONOSPACE)
+                            .style(iced::theme::Text::Color(Palette::BG_DEEP)),
+                    ]
+                    .spacing(1.0)
+                    .align_items(Alignment::Center)
+                } else {
+                    column![]
+                };
+                container(container(content).center_x().center_y())
+                    .width(Length::FillPortion(units))
+                    .height(Length::Fixed(34.0))
+                    .style(move |_t: &iced::Theme| widget::container::Appearance {
+                        background: Some(iced::Background::Color(color)),
+                        border: iced::Border {
+                            color: Palette::BG_DEEP,
+                            width: 1.0,
+                            radius: 0.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
             };
-            container(container(content).center_x().center_y())
-                .width(Length::FillPortion(units))
-                .height(Length::Fixed(34.0))
-                .style(move |_t: &iced::Theme| widget::container::Appearance {
-                    background: Some(iced::Background::Color(color)),
-                    border: iced::Border {
-                        color: Palette::BG_DEEP,
-                        width: 1.0,
-                        radius: 0.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
-        };
 
         let free_seg = || -> Element<'static, SetupMessage> {
             let units = portion(plan.free_mb);
@@ -587,6 +630,7 @@ impl SetupPage {
             row![
                 text("■")
                     .size(11.0)
+                    .font(Font::MONOSPACE)
                     .style(iced::theme::Text::Color(color)),
                 text(label)
                     .size(11.0)
@@ -599,8 +643,14 @@ impl SetupPage {
 
         let mut legend = row![
             item(Palette::ACCENT, format!("ESP — {}", mib_human(plan.esp_mb))),
-            item(Palette::WARN, format!("BIOS boot — {}", mib_human(plan.bios_mb))),
-            item(Palette::OK, format!("Payloads (ext4) — {}", mib_human(plan.payload_mb))),
+            item(
+                Palette::WARN,
+                format!("BIOS boot — {}", mib_human(plan.bios_mb))
+            ),
+            item(
+                Palette::OK,
+                format!("Payloads (ext4) — {}", mib_human(plan.payload_mb))
+            ),
         ]
         .spacing(16.0);
 
@@ -654,17 +704,11 @@ impl SetupPage {
         .into()
     }
 
-    fn view_actions(&self, disk: Option<&BlockDevice>) -> Element<'_, SetupMessage> {
-        let dev_name = disk
-            .map(|d| {
-                d.path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        let confirmed = !self.confirm_text.is_empty() && self.confirm_text == dev_name;
-        let can_start = confirmed && !self.running && disk.is_some();
+    fn view_actions(&self, disk: Option<&BlockDevice>, busy: bool) -> Element<'_, SetupMessage> {
+        let confirmed = disk
+            .is_some_and(|d| !self.confirm_text.is_empty() && self.confirm_text == device_name(d));
+        let problem = disk.and_then(|d| self.validate(d).err());
+        let can_start = confirmed && !self.running && !busy && problem.is_none();
 
         let setup_btn = if can_start {
             button(
@@ -685,8 +729,48 @@ impl SetupPage {
             .style(super::widgets::secondary())
         };
 
-        row![setup_btn].into()
+        let mut r = row![setup_btn].spacing(12.0).align_items(Alignment::Center);
+        if self.running {
+            r = r.push(
+                button(
+                    text(if self.cancelling {
+                        "Stopping…"
+                    } else {
+                        "Cancel"
+                    })
+                    .size(13.0),
+                )
+                .on_press_maybe((!self.cancelling).then_some(SetupMessage::Cancel))
+                .padding(Padding::new(12.0))
+                .style(super::widgets::secondary()),
+            );
+        } else if let Some(p) = problem {
+            r = r.push(
+                text(p)
+                    .size(11.0)
+                    .style(iced::theme::Text::Color(Palette::DANGER)),
+            );
+        } else if busy {
+            r = r.push(
+                text("Another job is running.")
+                    .size(11.0)
+                    .style(iced::theme::Text::Color(Palette::FG_DIM)),
+            );
+        }
+        r.into()
     }
+}
+
+/// Id of the scrollable that holds this page (set by the app).
+pub fn scroll_id() -> iced::widget::scrollable::Id {
+    iced::widget::scrollable::Id::new("setup-page")
+}
+
+fn device_name(d: &BlockDevice) -> String {
+    d.path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// One computed partition layout, ready for preview and execution.
@@ -730,8 +814,7 @@ pub fn compute_layout(
     match esp_input.trim().parse::<u64>() {
         Ok(v) if (33..=16384).contains(&v) => plan.esp_mb = v,
         Ok(_) => {
-            plan.error =
-                Some("ESP size must be 33–16384 MiB (FAT32 minimum is 33 MiB).".into());
+            plan.error = Some("ESP size must be 33–16384 MiB (FAT32 minimum is 33 MiB).".into());
             return plan;
         }
         Err(_) => {
@@ -770,8 +853,7 @@ pub fn compute_layout(
         let gib = match payload_input.trim().parse::<f64>() {
             Ok(v) if v > 0.0 => v,
             _ => {
-                plan.error =
-                    Some("Payload size must be a positive number of GiB.".into());
+                plan.error = Some("Payload size must be a positive number of GiB.".into());
                 return plan;
             }
         };
@@ -794,8 +876,7 @@ pub fn compute_layout(
     }
 
     if plan.esp_mb < 128 {
-        plan.warning =
-            Some("ESP under 128 MiB may be tight for some bootloader setups.".into());
+        plan.warning = Some("ESP under 128 MiB may be tight for some bootloader setups.".into());
     }
 
     plan.valid = true;
@@ -811,102 +892,49 @@ fn mib_human(mb: u64) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SetupOpts {
-    pub esp_size_mb: u32,
-    pub bios_boot_mb: u32,
-    /// Payload partition size in MiB; 0 = use all remaining disk space.
-    pub payload_size_mb: u64,
-    pub payload_label: String,
-    pub esp_label: String,
-    pub bootloader: Bootloader,
-    pub install_bios: bool,
-    pub install_uefi: bool,
-}
-
-async fn run_setup(sudo: &SudoSession, dev: &str, opts: SetupOpts) -> Result<()> {
-    use crate::core::script::script_path;
-
-    let script = script_path()?;
-
-    // GUI-2: Pass user-configured options as env vars to the bash script.
-    // Use `env` prefix so sudo preserves them (sudo strips env by default).
-    let argv: Vec<String> = vec![
-        "env".into(),
-        format!("ESP_SIZE_MB={}", opts.esp_size_mb),
-        format!("BIOS_BOOT_SIZE_MB={}", opts.bios_boot_mb),
-        format!("PAYLOAD_SIZE_MB={}", opts.payload_size_mb),
-        format!("PAYLOAD_LABEL={}", opts.payload_label),
-        format!("ESP_LABEL={}", opts.esp_label),
-        "ASSUME_YES=1".into(),
-        "bash".into(),
-        script,
-        "setup".into(),
-        dev.into(),
-    ];
-    let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-
-    let log_buf: std::sync::Arc<tokio::sync::Mutex<String>> =
-        std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
-    let log_for_cb = log_buf.clone();
-    let code = sudo
-        .run_streaming(&argv_refs, move |line: String| {
-            if let Ok(mut g) = log_for_cb.try_lock() {
-                g.push_str(&line);
-                g.push('\n');
-            }
-        })
-        .await?;
-    let log = log_buf.lock().await.clone();
-
-    if code != 0 {
-        return Err(crate::core::AppError::CommandFailed {
-            cmd: argv_refs.join(" "),
-            code,
-            output: log,
-        });
-    }
-
-    // If bootloader != GRUB2, also install it (the bash script installs GRUB2 by default)
-    if opts.bootloader != Bootloader::Grub2 {
-        use crate::core::bootloader::{install, InstallRequest};
-
-        // The engine unmounts everything when `setup` exits; mount the new
-        // partitions again before writing bootloader files to them.
-        crate::core::payload::mount_drive(sudo, dev).await?;
-        let payload_mount = crate::core::payload::PAYLOAD_MOUNT;
-        let esp_mount = format!("{}/boot/efi", payload_mount);
-        let boot_mount = format!("{}/boot", payload_mount);
-
-        let req = InstallRequest {
-            bootloader: opts.bootloader,
-            target_disk: dev.to_string(),
-            esp_mount,
-            boot_mount,
-            payload_mount: payload_mount.to_string(),
-            install_bios: opts.install_bios,
-            install_uefi: opts.install_uefi,
-        };
-
-        install(sudo, &req, |_| {}).await?;
-    }
-
-    Ok(())
-}
-
 /// Filesystem label limits, checked before anything touches the disk:
 /// FAT32 labels are at most 11 characters, ext4 labels at most 16 bytes.
 /// (The old 14-character default "DRIVESTAGE-EFI" made mkfs.fat fail
 /// half-way through every setup.)
 pub fn validate_labels(esp: &str, payload: &str) -> std::result::Result<(), String> {
     if esp.is_empty() || esp.len() > 11 {
-        return Err(format!("ESP label '{}' must be 1-11 characters (FAT32 limit).", esp));
+        return Err(format!(
+            "ESP label '{}' must be 1-11 characters (FAT32 limit).",
+            esp
+        ));
     }
-    if !esp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(format!("ESP label '{}' may only use letters, digits, '-' and '_'.", esp));
+    if !esp
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "ESP label '{}' may only use letters, digits, '-' and '_'.",
+            esp
+        ));
     }
     if payload.is_empty() || payload.len() > 16 {
-        return Err(format!("Payload label '{}' must be 1-16 bytes (ext4 limit).", payload));
+        return Err(format!(
+            "Payload label '{}' must be 1-16 bytes (ext4 limit).",
+            payload
+        ));
+    }
+    Ok(())
+}
+
+/// At least one boot target, and the non-GRUB UEFI menus need UEFI.
+pub fn validate_targets(
+    uefi: bool,
+    bios: bool,
+    menu: Bootloader,
+) -> std::result::Result<(), String> {
+    if !uefi && !bios {
+        return Err("Pick at least one boot target (UEFI or BIOS).".into());
+    }
+    if menu != Bootloader::Grub2 && !uefi {
+        return Err(format!(
+            "{} is a UEFI menu: enable UEFI boot or pick GRUB.",
+            menu.label()
+        ));
     }
     Ok(())
 }
@@ -914,6 +942,15 @@ pub fn validate_labels(esp: &str, payload: &str) -> std::result::Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_targets() {
+        assert!(validate_targets(true, true, Bootloader::Grub2).is_ok());
+        assert!(validate_targets(false, true, Bootloader::Grub2).is_ok());
+        assert!(validate_targets(true, false, Bootloader::SystemdBoot).is_ok());
+        assert!(validate_targets(false, false, Bootloader::Grub2).is_err());
+        assert!(validate_targets(false, true, Bootloader::Limine).is_err());
+    }
 
     #[test]
     fn test_validate_labels() {

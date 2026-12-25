@@ -26,8 +26,8 @@ and include:
    backtrace.
 4. **Environment** — distro + version, kernel, Rust version (if GUI-related),
    target USB device model/capacity, and ISO filenames involved.
-5. **Logs** — capture with `sudo blkstage.sh --help`-equivalent verbose
-   output or `RUST_LOG=debug` for the GUI. Redact sudo passwords — the script
+5. **Logs** — the engine's full terminal output, or the GUI's log panel
+   and its stderr with `RUST_LOG=debug`. Redact sudo passwords — the script
    and GUI never log them, but please double-check anything you paste.
 
 **Security issues** are handled separately — see [`SECURITY.md`](./SECURITY.md).
@@ -65,7 +65,7 @@ All contributions are merged under the project's [MIT license](./LICENSE).
 
 ### Rust (GUI)
 
-- Rust **1.75+** via [rustup](https://rustup.rs):
+- Rust **1.88+** via [rustup](https://rustup.rs):
   ```bash
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   rustup default stable
@@ -77,7 +77,7 @@ All contributions are merged under the project's [MIT license](./LICENSE).
   ```
 - Build the GUI from the repo root:
   ```bash
-  make gui          # cargo build --release in gui/
+  make gui          # cargo build --release (workspace member gui/)
   # or directly:
   cargo build --release
   ```
@@ -88,11 +88,12 @@ Standard Linux utilities plus `shellcheck` for linting:
 
 ```bash
 sudo apt-get install -y \
-    bash parted sfdisk dosfstools e2fsprogs util-linux \
-    grub-pc-bin grub-efi-amd64-bin tar rsync wipefs shellcheck
+    bash dosfstools e2fsprogs util-linux grub-pc-bin grub-efi-amd64-bin \
+    tar rsync busybox-static cpio shellcheck
 ```
 
-Optional for non-GRUB bootloaders: `bootctl`, `limine`, `refind-install`.
+Optional: systemd-boot, Limine 8+ or rEFInd (other UEFI menus); qemu and
+OVMF for `scripts/test_qemu_boot.sh`.
 
 ### Working inside the source tree
 
@@ -101,7 +102,7 @@ The repo is small enough that no special workspace tooling is required:
 ```
 drivestage/
 ├── scripts/blkstage.sh     ← the engine (single bash file)
-├── scripts/test_distro_detection.sh
+├── scripts/test_*.sh       ← distro patterns, loop device, QEMU boot
 ├── gui/                          ← Rust + Iced companion app
 └── (delivery files: Makefile, CHANGELOG.md, .github/, ...)
 ```
@@ -132,6 +133,18 @@ cd gui && cargo test --locked
 make test
 ```
 
+### Root tests on loop devices
+
+These need root and work on image files, never on real disks:
+
+```bash
+sudo TEST_IMG=/path/to/scratch.img scripts/test_loop_device.sh   # 17 checks
+sudo TEST_DIR=/path/to/scratch     scripts/test_qemu_boot.sh     # BIOS, UEFI, UEFI via systemd-boot
+```
+
+`gui/src/core/engine.rs` documents the ignored `live_engine_flow` test,
+which drives the engine through the GUI's runner on a scratch loop device.
+
 ### Lint gate
 
 ```bash
@@ -156,8 +169,9 @@ locally before pushing.
 - Core logic lives under `gui/src/core/`; UI pages under `gui/src/ui/`. Don't
   put business logic in UI modules or `iced` calls in core modules.
 - Public functions get doc comments (`///`). Internal helpers may use `//`.
-- Errors flow through `anyhow::Result` at the boundary; `thiserror` types for
-  typed errors in `core/error.rs`.
+- Errors are `thiserror` types in `core/error.rs` (`core::Result`).
+- Anything that touches a drive goes through the engine (`core/engine.rs`),
+  never a direct command from the GUI.
 
 ### Bash (`scripts/`)
 
@@ -167,8 +181,10 @@ locally before pushing.
 - Keep the engine as a single file. Don't split into a library tree.
 - Prefer `printf` over `echo` for any output that may contain backslashes or
   variable interpolation.
-- New distro support = one new `case` clause in `detect_distro_profile` **and**
-  one new test case in `scripts/test_distro_detection.sh`.
+- New distro support = one new `case` clause in `detect_distro_profile`, the
+  matching `regexp` in the `ds_iso_entry` GRUB template, **and** one new test
+  case in `scripts/test_distro_detection.sh`.
+- Long-running children go through `run_child`, so INT/TERM can stop them.
 
 ---
 
